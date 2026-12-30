@@ -1,0 +1,260 @@
+/// Exact signed (`Int128`) and unsigned (`UInt128`) 128-bit integers for RON
+/// without heap allocation.
+namespace ron
+
+/// Exact signed 128-bit two's-complement integer (`hi * 2^64 + lo`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Int128 {
+    pub hi: i64,
+    pub lo: u64,
+}
+
+/// Exact unsigned 128-bit integer (`hi * 2^64 + lo`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct UInt128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub const INT128_ZERO: Int128 = Int128 { hi: 0i64, lo: 0u64 }
+pub const INT128_ONE: Int128 = Int128 { hi: 0i64, lo: 1u64 }
+pub const INT128_MIN: Int128 = Int128 { hi: std.i64.MIN, lo: 0u64 }
+pub const INT128_MAX: Int128 = Int128 { hi: std.i64.MAX, lo: std.u64.MAX }
+
+pub const UINT128_ZERO: UInt128 = UInt128 { hi: 0u64, lo: 0u64 }
+pub const UINT128_ONE: UInt128 = UInt128 { hi: 0u64, lo: 1u64 }
+pub const UINT128_MAX: UInt128 = UInt128 { hi: std.u64.MAX, lo: std.u64.MAX }
+
+@inline
+pub fn Int128.zero() -> Int128 { INT128_ZERO }
+
+@inline
+pub fn Int128.from_parts(hi: i64, lo: u64) -> Int128 {
+    Int128 { hi, lo }
+}
+
+@inline
+pub fn Int128.from_i64(n: i64) -> Int128 {
+    let hi: i64 = if n < 0i64 { -1i64 } else { 0i64 }
+    Int128 { hi, lo: n.to_u64() }
+}
+
+@inline
+pub fn Int128.from_u64(n: u64) -> Int128 {
+    Int128 { hi: 0i64, lo: n }
+}
+
+@inline
+pub fn Int128.is_zero(x: Int128) -> bool {
+    x.hi == 0i64 && x.lo == 0u64
+}
+
+@inline
+pub fn Int128.is_negative(x: Int128) -> bool {
+    x.hi < 0i64
+}
+
+@inline
+pub fn Int128.to_i64(x: Int128) -> Option<i64> {
+    if x.hi == 0i64 && x.lo <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        .Some(x.lo.to_i64())
+    } else if x.hi == -1i64 && x.lo >= 0x8000_0000_0000_0000u64 {
+        .Some(x.lo.to_i64())
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn Int128.to_u64(x: Int128) -> Option<u64> {
+    if x.hi == 0i64 { .Some(x.lo) } else { .None }
+}
+
+@overflow(wrap)
+pub fn Int128.abs_unsigned(x: Int128) -> (u64, u64) {
+    if x.hi < 0i64 {
+        let neg_lo: u64 = 0u64 - x.lo
+        let borrow: u64 = if x.lo != 0u64 { 1u64 } else { 0u64 }
+        let neg_hi: u64 = 0u64 - x.hi.to_u64() - borrow
+        (neg_hi, neg_lo)
+    } else {
+        (x.hi.to_u64(), x.lo)
+    }
+}
+
+pub fn Int128.to_f64(x: Int128) -> f64 {
+    let (hi, lo): (u64, u64) = x.abs_unsigned()
+    let mag: f64 = hi.to_f64() * 18446744073709551616.0 + lo.to_f64()
+    if x.hi < 0i64 { 0.0 - mag } else { mag }
+}
+
+/// Converts a validated unsigned 128-bit magnitude `(hi, lo)` + sign into `Int128`.
+@overflow(wrap)
+pub fn Int128.from_magnitude(hi: u64, lo: u64, neg: bool) -> Int128 fails { std.Overflow } {
+    if !neg {
+        if hi > 0x7FFF_FFFF_FFFF_FFFFu64 { fail std.Overflow {} }
+        return Int128 { hi: hi.to_i64(), lo }
+    }
+    if hi == 0u64 && lo == 0u64 {
+        return INT128_ZERO
+    }
+    if hi > 0x8000_0000_0000_0000u64 || (hi == 0x8000_0000_0000_0000u64 && lo > 0u64) {
+        fail std.Overflow {}
+    }
+    let neg_lo: u64 = 0u64 - lo
+    let borrow: u64 = if lo != 0u64 { 1u64 } else { 0u64 }
+    let neg_hi: u64 = 0u64 - hi - borrow
+    Int128 { hi: neg_hi.to_i64(), lo: neg_lo }
+}
+
+@inline
+pub fn UInt128.zero() -> UInt128 { UINT128_ZERO }
+
+@inline
+pub fn UInt128.from_parts(hi: u64, lo: u64) -> UInt128 {
+    UInt128 { hi, lo }
+}
+
+@inline
+pub fn UInt128.from_u64(n: u64) -> UInt128 {
+    UInt128 { hi: 0u64, lo: n }
+}
+
+@inline
+pub fn UInt128.is_zero(x: UInt128) -> bool {
+    x.hi == 0u64 && x.lo == 0u64
+}
+
+@inline
+pub fn UInt128.to_u64(x: UInt128) -> Option<u64> {
+    if x.hi == 0u64 { .Some(x.lo) } else { .None }
+}
+
+@inline
+pub fn UInt128.to_i64(x: UInt128) -> Option<i64> {
+    if x.hi == 0u64 && x.lo <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        .Some(x.lo.to_i64())
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn UInt128.to_i128(x: UInt128) -> Option<Int128> {
+    if x.hi <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        .Some(Int128 { hi: x.hi.to_i64(), lo: x.lo })
+    } else {
+        .None
+    }
+}
+
+pub fn UInt128.to_f64(x: UInt128) -> f64 {
+    x.hi.to_f64() * 18446744073709551616.0 + x.lo.to_f64()
+}
+
+/// Multiplies unsigned 128-bit `(hi, lo)` by `radix` and adds `digit`, failing on overflow.
+@inline
+@overflow(wrap)
+pub fn u128_mul_add(hi: u64, lo: u64, radix: u64, digit: u64) -> (u64, u64) fails { std.Overflow } {
+    let p_lo: std.u64.Wide = std.u64.mul_wide(lo, radix)
+    let p_hi: std.u64.Wide = std.u64.mul_wide(hi, radix)
+    if p_hi.hi != 0u64 { fail std.Overflow {} }
+    let (h1, c1): (u64, bool) = p_hi.lo.carrying_add(p_lo.hi, false)
+    if c1 { fail std.Overflow {} }
+    let (l2, c2): (u64, bool) = p_lo.lo.carrying_add(digit, false)
+    let (h2, c3): (u64, bool) = h1.carrying_add(0u64, c2)
+    if c3 { fail std.Overflow {} }
+    (h2, l2)
+}
+
+/// Divides unsigned 128-bit `(hi, lo)` by `d > 0`, returning `((q_hi, q_lo), rem)`.
+@inline
+priv fn u128_div_rem_u64(hi: u64, lo: u64, d: u64) -> ((u64, u64), u64) requires d > 0u64 {
+    let q_hi: u64 = hi / d
+    let r_hi: u64 = hi - q_hi * d
+    let (q_lo, rem): (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi: r_hi, lo }, d) catch {
+        std.DivByZero {} | std.Overflow {} => (0u64, 0u64)
+    }
+    ((q_hi, q_lo), rem)
+}
+
+/// Appends `n` as exactly 18 zero-padded decimal digits.
+priv fn push_u64_padded18(mut out: std.text.Builder, n: u64) {
+    let buf: [u8; 18] = [48u8; 18]
+    let v: u64 = n
+    let i: u64 = 18u64
+    while i > 0u64 {
+        i -= 1u64
+        let q: u64 = v / 10u64
+        buf[i] = 48u8 + (v - q * 10u64).to_u8()
+        v = q
+    }
+    for k in 0u64..18u64 {
+        out.push_byte(buf[k])
+    }
+}
+
+/// Appends exact decimal representation of unsigned 128-bit `(hi, lo)` into `out`.
+priv fn push_u128_parts_decimal(hi: u64, lo: u64, mut out: std.text.Builder) {
+    if hi == 0u64 {
+        out.push_u64(lo)
+        return
+    }
+    let base: u64 = 1_000_000_000_000_000_000u64
+    let ((q1_hi, q1_lo), r0): ((u64, u64), u64) = u128_div_rem_u64(hi, lo, base)
+    if q1_hi == 0u64 && q1_lo < base {
+        out.push_u64(q1_lo)
+        push_u64_padded18(mut out, r0)
+        return
+    }
+    let ((_, q2_lo), r1): ((u64, u64), u64) = u128_div_rem_u64(q1_hi, q1_lo, base)
+    out.push_u64(q2_lo)
+    push_u64_padded18(mut out, r1)
+    push_u64_padded18(mut out, r0)
+}
+
+/// Appends exact decimal representation of `x` into `out`.
+pub fn Int128.push_decimal(x: Int128, mut out: std.text.Builder) {
+    if x.hi == 0i64 {
+        out.push_u64(x.lo)
+        return
+    }
+    if x.hi == -1i64 && x.lo >= 0x8000_0000_0000_0000u64 {
+        out.push_i64(x.lo.to_i64())
+        return
+    }
+    if x.hi < 0i64 {
+        out.push_byte('-')
+    }
+    let (hi, lo): (u64, u64) = x.abs_unsigned()
+    push_u128_parts_decimal(hi, lo, mut out)
+}
+
+/// Appends exact decimal representation of `x` into `out`.
+pub fn UInt128.push_decimal(x: UInt128, mut out: std.text.Builder) {
+    push_u128_parts_decimal(x.hi, x.lo, mut out)
+}
+
+pub fn Int128.to_str(x: Int128) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(40u64)
+    x.push_decimal(mut b)
+    b.finish()
+}
+
+pub fn UInt128.to_str(x: UInt128) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(40u64)
+    x.push_decimal(mut b)
+    b.finish()
+}
+
+impl std.Show for Int128 {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}
+
+impl std.Show for UInt128 {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_str())
+    }
+}

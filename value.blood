@@ -1,0 +1,569 @@
+/// Complete RON AST (`Value`, `Number`, `StructFields`, `VariantPayload`, `Document`)
+/// and ergonomic zero-copy navigation helpers.
+namespace ron
+
+/// IEEE-754 total order comparison for `f64` (matching Rust `f64::total_cmp`):
+/// `-NaN < -inf < ... < -0.0 < +0.0 < ... < +inf < +NaN`.
+@inline
+@overflow(wrap)
+pub fn f64_total_cmp(a: f64, b: f64) -> Ordering {
+    let ba: u64 = a.to_bits()
+    let bb: u64 = b.to_bits()
+    let sa: i64 = ba.to_i64()
+    let sb: i64 = bb.to_i64()
+    let ka: i64 = sa ^ ((sa >> 63i64).to_u64() >> 1u64).to_i64()
+    let kb: i64 = sb ^ ((sb >> 63i64).to_u64() >> 1u64).to_i64()
+    if ka < kb {
+        .Less
+    } else if ka > kb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Total-equality for `f64` values in RON AST: distinguishes `-0.0` vs `+0.0` and `-NaN` vs `+NaN`,
+/// while treating NaNs of the same sign as equal.
+@inline
+pub fn f64_total_eq(a: f64, b: f64) -> bool {
+    let ba: u64 = a.to_bits()
+    let bb: u64 = b.to_bits()
+    if ba == bb {
+        return true
+    }
+    // Any two NaNs with the same sign bit compare equal in RON Value equality.
+    if a != a && b != b {
+        return (ba >> 63u64) == (bb >> 63u64)
+    }
+    false
+}
+
+/// RON numeric value supporting signed/unsigned 64-bit and 128-bit integers plus IEEE-754 floats.
+@derive(Copy)
+pub enum Number {
+    Int(i64),
+    UInt(u64),
+    I128(Int128),
+    U128(UInt128),
+    Float(f64),
+}
+
+impl std.Eq for Number {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Int(x), .Int(y)) => x == y,
+            (.UInt(x), .UInt(y)) => x == y,
+            (.I128(x), .I128(y)) => x == y,
+            (.U128(x), .U128(y)) => x == y,
+            (.Float(x), .Float(y)) => f64_total_eq(x, y),
+            _ => false,
+        }
+    }
+}
+
+impl std.Hash for Number {
+    fn hash(v: Self) -> u64 {
+        match v {
+            .Int(x) => 1u64 ^ (x.to_u64().wrapping_mul(std.hash.FNV_PRIME)),
+            .UInt(x) => 2u64 ^ (x.wrapping_mul(std.hash.FNV_PRIME)),
+            .I128(x) => 3u64 ^ (std.Hash.hash(x).wrapping_mul(std.hash.FNV_PRIME)),
+            .U128(x) => 4u64 ^ (std.Hash.hash(x).wrapping_mul(std.hash.FNV_PRIME)),
+            .Float(x) => {
+                let bits: u64 = if x != x {
+                    if (x.to_bits() >> 63u64) != 0u64 { 0xFFF8_0000_0000_0000u64 } else { 0x7FF8_0000_0000_0000u64 }
+                } else {
+                    x.to_bits()
+                }
+                5u64 ^ (bits.wrapping_mul(std.hash.FNV_PRIME))
+            },
+        }
+    }
+}
+
+impl std.Show for Number {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Int(v) => {
+                s.push("Int(")
+                s.push_i64(v)
+                s.push(")")
+            },
+            .UInt(v) => {
+                s.push("UInt(")
+                s.push_u64(v)
+                s.push(")")
+            },
+            .I128(v) => {
+                s.push("I128(")
+                s.push(v.to_str())
+                s.push(")")
+            },
+            .U128(v) => {
+                s.push("U128(")
+                s.push(v.to_str())
+                s.push(")")
+            },
+            .Float(v) => {
+                s.push("Float(")
+                if v != v && (v.to_bits() >> 63u64) != 0u64 {
+                    s.push("-NaN")
+                } else {
+                    s.push_f64_shortest(v)
+                }
+                s.push(")")
+            },
+        }
+    }
+}
+
+@inline
+pub fn Number.from_i64(n: i64) -> Number { .Int(n) }
+
+@inline
+pub fn Number.from_u64(n: u64) -> Number { .UInt(n) }
+
+@inline
+pub fn Number.from_i128(n: Int128) -> Number { .I128(n) }
+
+@inline
+pub fn Number.from_u128(n: UInt128) -> Number { .U128(n) }
+
+@inline
+pub fn Number.from_f64(n: f64) -> Number { .Float(n) }
+
+@inline
+pub fn Number.from_f32(n: f32) -> Number { .Float(n.to_f64()) }
+
+@inline
+pub fn Number.is_float(n: Number) -> bool { n is .Float(_) }
+
+@inline
+pub fn Number.is_int(n: Number) -> bool { n is .Int(_) | .I128(_) }
+
+@inline
+pub fn Number.is_uint(n: Number) -> bool { n is .UInt(_) | .U128(_) }
+
+pub fn Number.as_i64(n: Number) -> Option<i64> {
+    match n {
+        .Int(v) => .Some(v),
+        .UInt(v) => if v <= 0x7FFF_FFFF_FFFF_FFFFu64 { .Some(v.to_i64()) } else { .None },
+        .I128(v) => v.to_i64(),
+        .U128(v) => v.to_i64(),
+        .Float(_) => .None,
+    }
+}
+
+pub fn Number.as_u64(n: Number) -> Option<u64> {
+    match n {
+        .UInt(v) => .Some(v),
+        .Int(v) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        .I128(v) => v.to_u64(),
+        .U128(v) => v.to_u64(),
+        .Float(_) => .None,
+    }
+}
+
+pub fn Number.as_i128(n: Number) -> Option<Int128> {
+    match n {
+        .Int(v) => .Some(Int128.from_i64(v)),
+        .UInt(v) => .Some(Int128.from_u64(v)),
+        .I128(v) => .Some(v),
+        .U128(v) => v.to_i128(),
+        .Float(_) => .None,
+    }
+}
+
+pub fn Number.as_u128(n: Number) -> Option<UInt128> {
+    match n {
+        .UInt(v) => .Some(UInt128.from_u64(v)),
+        .Int(v) => if v >= 0i64 { .Some(UInt128.from_u64(v.to_u64())) } else { .None },
+        .U128(v) => .Some(v),
+        .I128(v) => if !v.is_negative() { .Some(UInt128.from_parts(v.hi.to_u64(), v.lo)) } else { .None },
+        .Float(_) => .None,
+    }
+}
+
+pub fn Number.as_f64(n: Number) -> f64 {
+    match n {
+        .Int(v) => v.to_f64(),
+        .UInt(v) => v.to_f64(),
+        .I128(v) => v.to_f64(),
+        .U128(v) => v.to_f64(),
+        .Float(v) => v,
+    }
+}
+
+/// Fields payload of a `NamedStruct`.
+@derive(Eq, std.Show)
+pub enum StructFields {
+    Unit,
+    Tuple(Vec<Value>),
+    Named(Vec<(str, Value)>),
+}
+
+/// Payload of an `EnumVariant`.
+@derive(Eq, std.Show)
+pub enum VariantPayload {
+    Unit,
+    Tuple(Vec<Value>),
+    Named(Vec<(str, Value)>),
+}
+
+/// Complete dynamic RON AST node preserving structs, tuples, enums, options, maps,
+/// sequences, byte strings, chars, numbers, booleans, and unit.
+@derive(Eq, std.Show)
+pub enum Value {
+    Unit,
+    Bool(bool),
+    Char(u32),
+    Number(Number),
+    String(str),
+    Bytes(Vec<u8>),
+    Option(Option<Value>),
+    Seq(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+    Tuple(Vec<Value>),
+    NamedStruct(str, StructFields),
+    AnonStruct(Vec<(str, Value)>),
+    EnumVariant(str, VariantPayload),
+}
+
+/// A parsed RON document along with its active and declared extensions.
+@derive(Eq, std.Show)
+pub struct Document {
+    pub extensions: Extensions,
+    pub declared_extensions: Extensions,
+    pub value: Value,
+}
+
+// --- Constructors ---
+
+@inline pub fn Value.unit() -> Value { .Unit }
+@inline pub fn Value.bool_val(b: bool) -> Value { .Bool(b) }
+@inline pub fn Value.char_val(c: u32) -> Value { .Char(c) }
+@inline pub fn Value.int(n: i64) -> Value { .Number(.Int(n)) }
+@inline pub fn Value.uint(n: u64) -> Value { .Number(.UInt(n)) }
+@inline pub fn Value.i128(n: Int128) -> Value { .Number(.I128(n)) }
+@inline pub fn Value.u128(n: UInt128) -> Value { .Number(.U128(n)) }
+@inline pub fn Value.float(f: f64) -> Value { .Number(.Float(f)) }
+@inline pub fn Value.str_val(move s: str) -> Value { .String(move s) }
+@inline pub fn Value.bytes_val(move b: Vec<u8>) -> Value { .Bytes(move b) }
+@inline pub fn Value.none() -> Value { .Option(.None) }
+@inline pub fn Value.some(move v: Value) -> Value { .Option(.Some(move v)) }
+@inline pub fn Value.seq(move items: Vec<Value>) -> Value { .Seq(move items) }
+@inline pub fn Value.map(move entries: Vec<(Value, Value)>) -> Value { .Map(move entries) }
+@inline pub fn Value.tuple(move items: Vec<Value>) -> Value { .Tuple(move items) }
+@inline pub fn Value.anon_struct(move fields: Vec<(str, Value)>) -> Value { .AnonStruct(move fields) }
+@inline pub fn Value.named_struct(move name: str, move fields: StructFields) -> Value { .NamedStruct(move name, move fields) }
+@inline pub fn Value.named_struct_fields(move name: str, move fields: Vec<(str, Value)>) -> Value { .NamedStruct(move name, .Named(move fields)) }
+@inline pub fn Value.named_tuple_struct(move name: str, move items: Vec<Value>) -> Value { .NamedStruct(move name, .Tuple(move items)) }
+@inline pub fn Value.unit_struct(move name: str) -> Value { .NamedStruct(move name, .Unit) }
+@inline pub fn Value.enum_unit(move name: str) -> Value { .EnumVariant(move name, .Unit) }
+@inline pub fn Value.enum_tuple(move name: str, move items: Vec<Value>) -> Value { .EnumVariant(move name, .Tuple(move items)) }
+@inline pub fn Value.enum_struct(move name: str, move fields: Vec<(str, Value)>) -> Value { .EnumVariant(move name, .Named(move fields)) }
+
+// --- Predicates ---
+
+@inline pub fn Value.is_unit(v: Value) -> bool { v is .Unit }
+@inline pub fn Value.is_bool(v: Value) -> bool { v is .Bool(_) }
+@inline pub fn Value.is_char(v: Value) -> bool { v is .Char(_) }
+@inline pub fn Value.is_number(v: Value) -> bool { v is .Number(_) }
+@inline pub fn Value.is_string(v: Value) -> bool { v is .String(_) }
+@inline pub fn Value.is_bytes(v: Value) -> bool { v is .Bytes(_) }
+@inline pub fn Value.is_option(v: Value) -> bool { v is .Option(_) }
+@inline pub fn Value.is_some(v: Value) -> bool { v is .Option(.Some(_)) }
+@inline pub fn Value.is_none(v: Value) -> bool { v is .Option(.None) }
+@inline pub fn Value.is_seq(v: Value) -> bool { v is .Seq(_) }
+@inline pub fn Value.is_map(v: Value) -> bool { v is .Map(_) }
+@inline pub fn Value.is_tuple(v: Value) -> bool { v is .Tuple(_) }
+@inline pub fn Value.is_named_struct(v: Value) -> bool { v is .NamedStruct(_, _) }
+@inline pub fn Value.is_anon_struct(v: Value) -> bool { v is .AnonStruct(_) }
+@inline pub fn Value.is_struct(v: Value) -> bool { v is .NamedStruct(_, _) | .AnonStruct(_) }
+@inline pub fn Value.is_enum_variant(v: Value) -> bool { v is .EnumVariant(_, _) }
+
+// --- Borrowed & scalar accessors ---
+
+@inline
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_char(v: Value) -> Option<u32> {
+    match v {
+        .Char(c) => .Some(c),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_number(v: Value) -> Option<Number> {
+    match v {
+        .Number(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Number(n) => n.as_i64(),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Number(n) => n.as_u64(),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_i128(v: Value) -> Option<Int128> {
+    match v {
+        .Number(n) => n.as_i128(),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_u128(v: Value) -> Option<UInt128> {
+    match v {
+        .Number(n) => n.as_u128(),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Number(n) => .Some(n.as_f64()),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_bytes(v: Value) -> Option<[u8]> {
+    match v {
+        .Bytes(bs) => .Some(bs.view_of()),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_seq(v: Value) -> Option<[Value]> {
+    match v {
+        .Seq(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_tuple(v: Value) -> Option<[Value]> {
+    match v {
+        .Tuple(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_map(v: Value) -> Option<[(Value, Value)]> {
+    match v {
+        .Map(entries) => .Some(entries.view_of()),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.as_option_view(v: Value) -> Option<Option<view Value>> {
+    match v {
+        .Option(.None) => .Some(.None),
+        .Option(.Some(inner)) => .Some(.Some(inner)),
+        _ => .None,
+    }
+}
+
+/// Extension-aware `Option` view: when `IMPLICIT_SOME` is enabled, any non-`Option` value
+/// is viewed as `.Some(.Some(v))`.
+@inline
+pub fn Value.as_option_with(v: Value, exts: Extensions) -> Option<Option<view Value>> {
+    match v {
+        .Option(.None) => .Some(.None),
+        .Option(.Some(inner)) => .Some(.Some(inner)),
+        _ => if exts.contains(Extensions.implicit_some()) { .Some(.Some(v)) } else { .None },
+    }
+}
+
+/// Unwraps a 1-element tuple or 1-element tuple struct when `UNWRAP_NEWTYPES` applies.
+pub fn Value.unwrap_newtype_view(v: Value) -> view Value {
+    match v {
+        .Tuple(items) => if items.len() == 1u64 { items[0u64] } else { v },
+        .NamedStruct(_, .Tuple(items)) => if items.len() == 1u64 { items[0u64] } else { v },
+        _ => v,
+    }
+}
+
+@inline
+pub fn Value.struct_name(v: Value) -> Option<view str> {
+    match v {
+        .NamedStruct(name, _) => .Some(name),
+        .EnumVariant(name, _) => .Some(name),
+        _ => .None,
+    }
+}
+
+@inline
+pub fn Value.variant_name(v: Value) -> Option<view str> {
+    match v {
+        .EnumVariant(name, _) => .Some(name),
+        _ => .None,
+    }
+}
+
+/// Element, entry, field, or byte count of `v`.
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .String(s) => s.len(),
+        .Bytes(bs) => bs.len(),
+        .Seq(items) => items.len(),
+        .Tuple(items) => items.len(),
+        .Map(entries) => entries.len(),
+        .AnonStruct(fields) => fields.len(),
+        .NamedStruct(_, .Unit) => 0u64,
+        .NamedStruct(_, .Tuple(items)) => items.len(),
+        .NamedStruct(_, .Named(fields)) => fields.len(),
+        .EnumVariant(_, .Unit) => 0u64,
+        .EnumVariant(_, .Tuple(items)) => items.len(),
+        .EnumVariant(_, .Named(fields)) => fields.len(),
+        .Unit | .Bool(_) | .Char(_) | .Number(_) | .Option(_) => 0u64,
+    }
+}
+
+priv fn find_named_field(fields: [(str, Value)], name: str) -> Option<view Value> {
+    let n: u64 = fields.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break .None }
+        if fields[i].0 == name { break .Some(fields[i].1) }
+        continue(i + 1u64)
+    }
+}
+
+/// Borrows named field `name` from a struct, struct enum variant, or string-keyed map.
+pub fn Value.field(v: Value, name: str) -> Option<view Value> {
+    match v {
+        .AnonStruct(fields) => find_named_field(fields.view_of(), name),
+        .NamedStruct(_, .Named(fields)) => find_named_field(fields.view_of(), name),
+        .EnumVariant(_, .Named(fields)) => find_named_field(fields.view_of(), name),
+        .Map(entries) => v.map_get_str(name),
+        _ => .None,
+    }
+}
+
+/// Borrows positional element `index` from a sequence, tuple, tuple struct, or tuple variant.
+pub fn Value.at(v: Value, index: u64) -> Option<view Value> {
+    match v {
+        .Seq(items) => if index < items.len() { .Some(items[index]) } else { .None },
+        .Tuple(items) => if index < items.len() { .Some(items[index]) } else { .None },
+        .NamedStruct(_, .Tuple(items)) => if index < items.len() { .Some(items[index]) } else { .None },
+        .EnumVariant(_, .Tuple(items)) => if index < items.len() { .Some(items[index]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Borrows the value associated with `key` in a `Map` (last-key-wins if duplicates exist).
+pub fn Value.map_get(v: Value, key: Value) -> Option<view Value> {
+    match v {
+        .Map(entries) => {
+            let n: u64 = entries.len()
+            loop (i: u64 = n) {
+                if i == 0u64 { break .None }
+                let idx: u64 = i - 1u64
+                if entries[idx].0 == key { break .Some(entries[idx].1) }
+                continue(idx)
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Borrows the value associated with string key `key` in a `Map` without cloning `key`.
+pub fn Value.map_get_str(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Map(entries) => {
+            let n: u64 = entries.len()
+            loop (i: u64 = n) {
+                if i == 0u64 { break .None }
+                let idx: u64 = i - 1u64
+                if entries[idx].0 is .String(k) && k == key {
+                    break .Some(entries[idx].1)
+                }
+                continue(idx)
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_decimal_index(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        let next: u64 = try { acc.checked_mul(10u64)?.checked_add(d)? } catch {
+            std.Overflow {} => return .None,
+        }
+        acc = next
+    }
+    .Some(acc)
+}
+
+/// Navigates a dot-separated path (field names and decimal indices, e.g. `"window.size.0"`).
+pub fn Value.get_path(v: Value, path: str) -> Option<view Value> {
+    if path.is_empty() {
+        return .Some(v)
+    }
+    let b: [u8] = path
+    let n: u64 = b.len()
+    let cur: view Value = v
+    let seg_start: u64 = 0u64
+    loop {
+        let seg_end: u64 = seg_start
+        while seg_end < n && b[seg_end] != '.' {
+            seg_end += 1u64
+        }
+        let seg: view str = path[seg_start..seg_end]
+        let next: Option<view Value> = match cur.field(seg) {
+            .Some(found) => .Some(found),
+            .None => match parse_decimal_index(seg) {
+                .Some(idx) => cur.at(idx),
+                .None => .None,
+            },
+        }
+        match next {
+            .Some(found) => {
+                cur = found
+                if seg_end >= n {
+                    break .Some(cur)
+                }
+                seg_start = seg_end + 1u64
+            },
+            .None => break .None,
+        }
+    }
+}

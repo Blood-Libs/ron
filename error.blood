@@ -1,0 +1,209 @@
+/// Source positions, spans, and structured RON parse/serialization errors.
+namespace ron
+
+/// 1-based line and Unicode scalar column plus 0-based byte offset within the input.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct Position {
+    pub line: u64,
+    pub col: u64,
+    pub byte_offset: u64,
+}
+
+/// Inclusive-to-exclusive source span between two positions.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub struct Span {
+    pub start: Position,
+    pub end: Position,
+}
+
+@inline
+pub fn Position.start() -> Position {
+    Position { line: 1u64, col: 1u64, byte_offset: 0u64 }
+}
+
+/// Computes `Position` at `byte_offset` in `src` (counting `\n` for lines and UTF-8 scalar
+/// lead bytes for columns, matching upstream `ron::error::Position`).
+@overflow(wrap)
+pub fn Position.from_offset(src: [u8], byte_offset: u64) -> Position {
+    let limit: u64 = if byte_offset < src.len() { byte_offset } else { src.len() }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = src[i]
+        if b == '\n' {
+            line += 1u64
+            col = 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    Position { line, col, byte_offset: limit }
+}
+
+pub fn Position.format(p: Position) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    b.push_u64(p.line)
+    b.push_byte(':')
+    b.push_u64(p.col)
+    b.finish()
+}
+
+pub fn Span.format(s: Span) -> str {
+    if s.start == s.end {
+        return s.start.format()
+    }
+    let b: std.text.Builder = std.text.Builder.with_capacity(48u64)
+    b.push_u64(s.start.line)
+    b.push_byte(':')
+    b.push_u64(s.start.col)
+    b.push_byte('-')
+    b.push_u64(s.end.line)
+    b.push_byte(':')
+    b.push_u64(s.end.col)
+    b.finish()
+}
+
+/// Structured classification of all RON parse, serialization, and JSON-bridge errors.
+@derive(Eq, std.Show)
+pub enum ErrorCode {
+    Eof,
+    ExpectedArray,
+    ExpectedArrayEnd,
+    ExpectedAttribute,
+    ExpectedAttributeEnd,
+    ExpectedBoolean,
+    ExpectedComma,
+    ExpectedChar,
+    ExpectedByteLiteral,
+    ExpectedFloat,
+    FloatUnderscore,
+    ExpectedInteger,
+    ExpectedOption,
+    ExpectedOptionEnd,
+    ExpectedMap,
+    ExpectedMapColon,
+    ExpectedMapEnd,
+    ExpectedStructLike,
+    ExpectedStructLikeEnd,
+    ExpectedUnit,
+    ExpectedString,
+    ExpectedByteString,
+    ExpectedStringEnd,
+    ExpectedIdentifier,
+    InvalidEscape { detail: str },
+    IntegerOutOfBounds,
+    InvalidIntegerDigit { digit: u32, base: u8 },
+    NoSuchExtension { name: str },
+    UnclosedBlockComment,
+    UnderscoreAtBeginning,
+    UnexpectedChar { ch: u32 },
+    InvalidUtf8 { byte_offset: u64 },
+    TrailingCharacters,
+    InvalidIdentifier { name: str },
+    SuggestRawIdentifier { ident: str },
+    ExceededRecursionLimit,
+    ExpectedStructName,
+    DuplicateStructField { field: str },
+    InvalidPrettyConfig { detail: str },
+    JsonError { detail: str },
+    Message { text: str },
+}
+
+/// Structured RON error carrying `code`, primary `position`, and source `span`.
+@derive(Eq, std.Show)
+pub struct RonError {
+    pub code: ErrorCode,
+    pub position: Position,
+    pub span: Span,
+}
+
+pub fn RonError.at(src: [u8], start_off: u64, end_off: u64, move code: ErrorCode) -> RonError {
+    let start: Position = Position.from_offset(src, start_off)
+    let end: Position = Position.from_offset(src, end_off)
+    RonError {
+        code,
+        position: end,
+        span: Span { start, end },
+    }
+}
+
+pub fn RonError.without_span(move code: ErrorCode) -> RonError {
+    let p: Position = Position.start()
+    RonError {
+        code,
+        position: p,
+        span: Span { start: p, end: p },
+    }
+}
+
+/// Formats `code` as a human-readable diagnostic message.
+pub fn ErrorCode.message(code: ErrorCode) -> str {
+    match code {
+        .Eof => "Unexpected end of RON",
+        .ExpectedArray => "Expected opening `[`",
+        .ExpectedArrayEnd => "Expected closing `]`",
+        .ExpectedAttribute => "Expected an `#![enable(...)]` attribute",
+        .ExpectedAttributeEnd => "Expected closing `)]` after the enable attribute",
+        .ExpectedBoolean => "Expected boolean",
+        .ExpectedComma => "Expected comma",
+        .ExpectedChar => "Expected char",
+        .ExpectedByteLiteral => "Expected byte literal",
+        .ExpectedFloat => "Expected float",
+        .FloatUnderscore => "Unexpected underscore in float",
+        .ExpectedInteger => "Expected integer",
+        .ExpectedOption => "Expected option",
+        .ExpectedOptionEnd => "Expected closing `)`",
+        .ExpectedMap => "Expected opening `{`",
+        .ExpectedMapColon => "Expected colon",
+        .ExpectedMapEnd => "Expected closing `}`",
+        .ExpectedStructLike => "Expected opening `(`",
+        .ExpectedStructLikeEnd => "Expected closing `)`",
+        .ExpectedUnit => "Expected unit",
+        .ExpectedString => "Expected string",
+        .ExpectedByteString => "Expected byte string",
+        .ExpectedStringEnd => "Expected end of string",
+        .ExpectedIdentifier => "Expected identifier",
+        .InvalidEscape { detail } => detail.clone(),
+        .IntegerOutOfBounds => "Integer is out of bounds",
+        .InvalidIntegerDigit { digit, base } => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(48u64)
+            b.push_str("Invalid digit '")
+            let _ = b.push_scalar(digit)
+            b.push_str("' for base ")
+            b.push_u64(base.to_u64())
+            b.push_str(" integers")
+            b.finish()
+        },
+        .NoSuchExtension { name } => "No RON extension named `${name}`",
+        .UnclosedBlockComment => "Unclosed block comment",
+        .UnderscoreAtBeginning => "Unexpected leading underscore in a number",
+        .UnexpectedChar { ch } => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(32u64)
+            b.push_str("Unexpected char '")
+            let _ = b.push_scalar(ch)
+            b.push_byte('\'')
+            b.finish()
+        },
+        .InvalidUtf8 { byte_offset } => "Invalid UTF-8 at byte ${byte_offset}",
+        .TrailingCharacters => "Non-whitespace trailing characters",
+        .InvalidIdentifier { name } => "Invalid identifier \"${name}\"",
+        .SuggestRawIdentifier { ident } => "Found invalid std identifier \"${ident}\", try the raw identifier `r#${ident}` instead",
+        .ExceededRecursionLimit => "Exceeded recursion limit",
+        .ExpectedStructName => "Expected explicit struct name",
+        .DuplicateStructField { field } => "Unexpected duplicate field named `${field}`",
+        .InvalidPrettyConfig { detail } => detail.clone(),
+        .JsonError { detail } => detail.clone(),
+        .Message { text } => text.clone(),
+    }
+}
+
+/// Formats `e` as `"<span_or_pos>: <message>"`.
+pub fn RonError.display(e: RonError) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(96u64)
+    b.push_str(e.span.format())
+    b.push_str(": ")
+    b.push_str(e.code.message())
+    b.finish()
+}

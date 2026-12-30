@@ -1,0 +1,9 @@
+/// `ron`: a pure Blood parser, AST, extensions engine, compact & pretty serializer,
+/// and JSON bridge for RON (Rusty Object Notation).
+Package {
+    name: "ron"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

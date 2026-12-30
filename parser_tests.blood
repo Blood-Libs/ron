@@ -1,0 +1,422 @@
+/// Comprehensive parser tests porting upstream `ron-rs/ron/tests/` vectors:
+/// nested comments, numbers/suffixes/bases, special floats, escapes/raw/byte strings,
+/// extensions, raw/Unicode identifiers, ranges, trailing commas, error positions,
+/// recursion limits, and linear-scaling regressions.
+namespace ron
+
+priv fn expect_err(src: str) -> RonError {
+    try {
+        let _ = from_str(src)?
+        assert false
+        RonError.without_span(.Eof)
+    } catch {
+        e => e,
+    }
+}
+
+priv fn expect_err_with(src: str, opts: Options) -> RonError {
+    try {
+        let _ = from_str_with(src, opts)?
+        assert false
+        RonError.without_span(.Eof)
+    } catch {
+        e => e,
+    }
+}
+
+// --- Comments (`tests/comments.rs`) ---
+
+test "comments simple and nested" {
+    let v1: Value = from_str("/*\n * We got a hexadecimal number here!\n *\n */0x507")?
+    assert v1 == .Number(.UInt(0x507u64))
+
+    let nested: str = "/*\n        /* quite * some * nesting * going * on * /* here /* (yeah, maybe a bit too much) */ */ */\n    */\n    // The actual value comes.. /*\n    // very soon, these are just checks that */\n    // multi-line comments don't trigger in line comments /*\n\"THE VALUE\" /* This is the value /* :) */ */\n    "
+    assert from_str(nested)? == .String("THE VALUE")
+}
+
+test "comments unclosed and unexpected char" {
+    let e1: RonError = expect_err("\"hi\" /*")
+    assert e1.code == .UnclosedBlockComment
+    assert e1.span.start.line == 1u64 && e1.span.start.col == 6u64
+    assert e1.span.end.line == 1u64 && e1.span.end.col == 8u64
+
+    let e2: RonError = expect_err("/* /* nested */ unclosed\n\"val\"\n")
+    assert e2.code == .UnclosedBlockComment
+
+    let e3: RonError = expect_err("42 /q")
+    assert e3.code == .UnexpectedChar { ch: 'q' }
+    assert e3.span.start.line == 1u64 && e3.span.start.col == 4u64
+    assert e3.span.end.line == 1u64 && e3.span.end.col == 6u64
+}
+
+test "whitespace and comments inside unit and parens" {
+    assert from_str("()")? == .Unit
+    assert from_str("( )")? == .Unit
+    assert from_str("(\n)")? == .Unit
+    assert from_str("(/* empty */)")? == .Unit
+    assert from_str("( // empty\n)")? == .Unit
+    assert from_str("( /* 1, */ 2 )")? == Value.tuple([Value.uint(2u64)])
+    assert from_str("( 1, 2 )")? == Value.tuple([Value.uint(1u64), Value.uint(2u64)])
+    assert from_str("( /* a */ a: 1 )")? == Value.anon_struct([("a", Value.uint(1u64))])
+
+    let e: RonError = expect_err("( /* )")
+    assert e.code == .UnclosedBlockComment
+}
+
+// --- Numbers, bases, suffixes, 128-bit (`tests/numbers.rs`, `599_integer_suffix.rs`, `min_max.rs`, `large_number.rs`) ---
+
+test "numbers hex bin oct dec" {
+    assert from_str("0x507")? == Value.uint(0x507u64)
+    assert from_str("0x1A5")? == Value.uint(0x1A5u64)
+    assert from_str("0x53C537")? == Value.uint(0x53C537u64)
+    assert from_str("0b101")? == Value.uint(5u64)
+    assert from_str("0b001")? == Value.uint(1u64)
+    assert from_str("0b100100")? == Value.uint(36u64)
+    assert from_str("0o1461")? == Value.uint(817u64)
+    assert from_str("0o051")? == Value.uint(41u64)
+    assert from_str("0o150700")? == Value.uint(53696u64)
+    assert from_str("1461")? == Value.uint(1461u64)
+    assert from_str("+51")? == Value.uint(51u64)
+    assert from_str("-51")? == Value.int(-51i64)
+    assert from_str("-0")? == Value.uint(0u64)
+    assert from_str("1_000_000")? == Value.uint(1000000u64)
+
+    assert expect_err("0x").code == .ExpectedInteger
+    assert expect_err("0x_1").code == .UnderscoreAtBeginning
+    assert expect_err("0b").code == .ExpectedInteger
+    assert expect_err("0b_1").code == .UnderscoreAtBeginning
+    assert expect_err("0o").code == .ExpectedInteger
+    assert expect_err("0o_1").code == .UnderscoreAtBeginning
+    assert expect_err("-_1").code == .UnderscoreAtBeginning
+    assert expect_err("0b102").code == .InvalidIntegerDigit { digit: '2', base: 2u8 }
+    assert expect_err("0o78").code == .InvalidIntegerDigit { digit: '8', base: 8u8 }
+    assert expect_err("12a").code == .InvalidIntegerDigit { digit: 'a', base: 10u8 }
+}
+
+test "numbers explicit suffixes and bounds" {
+    assert from_str("-0b101010i32")? == Value.int(-42i64)
+    assert from_str("0b101010u32")? == Value.uint(42u64)
+    assert from_str("-0b10_10_10i32")? == Value.int(-42i64)
+    assert from_str("0b101_010_u32")? == Value.uint(42u64)
+    assert from_str("-0o52i32")? == Value.int(-42i64)
+    assert from_str("0o52u32")? == Value.uint(42u64)
+    assert from_str("-0o52_i32")? == Value.int(-42i64)
+    assert from_str("0o5_2u32")? == Value.uint(42u64)
+    assert from_str("-42i32")? == Value.int(-42i64)
+    assert from_str("42u32")? == Value.uint(42u64)
+    assert from_str("00i32")? == Value.int(0i64)
+    assert from_str("-0x2Ai32")? == Value.int(-42i64)
+    assert from_str("0x2Au32")? == Value.uint(42u64)
+    assert from_str("-128i8")? == Value.int(-128i64)
+    assert from_str("127i8")? == Value.int(127i64)
+    assert from_str("255u8")? == Value.uint(255u64)
+    assert from_str("-0u8")? == Value.uint(0u64)
+
+    assert from_str("-0x2_Ai32")? == Value.int(-42i64)
+    assert from_str("0x2A_u32")? == Value.uint(42u64)
+    assert from_str("-42_i32")? == Value.int(-42i64)
+    assert from_str("4_2u32")? == Value.uint(42u64)
+    assert expect_err("10000000000000000000000000000000000000000u128").code == .IntegerOutOfBounds
+    assert expect_err("256u8").code == .IntegerOutOfBounds
+    assert expect_err("-1u8").code == .IntegerOutOfBounds
+    assert expect_err("-129i8").code == .IntegerOutOfBounds
+    assert expect_err("128i8").code == .IntegerOutOfBounds
+    assert expect_err("-0b101010i31").code == .TrailingCharacters
+    assert expect_err("0x2Aj32").code == .TrailingCharacters
+    assert expect_err("0o_52_i32").code == .UnderscoreAtBeginning
+}
+
+test "numbers 64-bit and 128-bit extremes and large float fallback" {
+    assert from_str("-9223372036854775808")? == Value.int(std.i64.MIN)
+    assert from_str("9223372036854775807i64")? == Value.int(std.i64.MAX)
+    assert from_str("18446744073709551615")? == Value.uint(std.u64.MAX)
+    assert from_str("18446744073709551616")? == Value.u128(UInt128.from_parts(1u64, 0u64))
+    assert from_str("-170141183460469231731687303715884105728")? == Value.i128(INT128_MIN)
+    assert from_str("170141183460469231731687303715884105727i128")? == Value.i128(INT128_MAX)
+    assert from_str("340282366920938463463374607431768211455u128")? == Value.u128(UINT128_MAX)
+
+    // Huge unsuffixed decimal (> u128::MAX) falls back to float
+    let huge: Value = from_str("10000000000000000000000000000000000000000")?
+    assert huge.is_number()
+    assert huge.as_f64() == .Some(1e40)
+}
+
+// --- Floats (`tests/370_float_parsing.rs`, `637_float_exponent.rs`) ---
+
+test "floats standard exponents special values and suffixes" {
+    assert from_str("inf")? == Value.float(std.f64.from_bits(std.f64.INF))
+    assert from_str("+inf")? == Value.float(std.f64.from_bits(std.f64.INF))
+    assert from_str("-inf")? == Value.float(std.f64.from_bits(std.f64.SIGN | std.f64.INF))
+    assert from_str("inff32")? == Value.float(std.f64.from_bits(std.f64.INF))
+    assert from_str("-inff64")? == Value.float(std.f64.from_bits(std.f64.SIGN | std.f64.INF))
+
+    let nan_pos: Value = from_str("NaN")?
+    let nan_neg: Value = from_str("-NaN")?
+    assert nan_pos == Value.float(std.f64.NAN)
+    assert nan_neg != nan_pos
+    assert (nan_neg.as_f64() ?? 0.0).to_bits() >> 63u64 == 1u64
+    assert from_str("+NaNf64")? == nan_pos
+    assert from_str("-NaNf32")? == nan_neg
+
+    assert from_str("1e3")? == Value.float(1000.0)
+    assert from_str("1e+1")? == Value.float(10.0)
+    assert from_str("7E-1")? == Value.float(0.7)
+    assert from_str("1.")? == Value.float(1.0)
+    assert from_str("+1.1")? == Value.float(1.1)
+    assert from_str("-1.42")? == Value.float(-1.42)
+    assert from_str("-1.5e3")? == Value.float(-1500.0)
+    assert from_str("1.e+1")? == Value.float(10.0)
+    assert from_str("7.4E-1")? == Value.float(0.74)
+    assert from_str(".1")? == Value.float(0.1)
+    assert from_str("+.1")? == Value.float(0.1)
+    assert from_str("-.42")? == Value.float(-0.42)
+    assert from_str("-.5e3")? == Value.float(-500.0)
+    assert from_str(".3e+1")? == Value.float(3.0)
+    assert from_str(".4E-1")? == Value.float(0.04)
+    assert from_str("1_0.1_0")? == Value.float(10.1)
+    assert from_str("1_0.10")? == Value.float(10.1)
+    assert from_str("10.1_0")? == Value.float(10.1)
+    assert from_str("1f64")? == Value.float(1.0)
+    assert from_str("-0.0")? == Value.float(std.f64.from_bits(std.f64.SIGN))
+
+    assert expect_err("1.0e1.0").code == .ExpectedFloat
+    assert expect_err("1._0").code == .FloatUnderscore
+    assert expect_err("._5").code == .FloatUnderscore
+}
+
+// --- Strings, raw strings, byte strings, chars, byte literals (`escape.rs`, `438`, `614`) ---
+
+test "strings escapes continuations and raw strings" {
+    assert from_str("\"hello world\"")? == Value.str_val("hello world")
+    assert from_str("\"\\x07\"")? == Value.str_val("\u{7}")
+    assert from_str("\"\\u{7}\"")? == Value.str_val("\u{7}")
+    assert from_str("\"\\u{1F980}\"")? == Value.str_val("🦀")
+    assert from_str("\"\\xf0\\x9f\\xa6\\x80\"")? == Value.str_val("🦀")
+    assert from_str("\"Hello\\0World!\"")? == Value.str_val("Hello\u{0}World!")
+    assert from_str("\"foo\\\n    bar\"")? == Value.str_val("foobar")
+    assert from_str("\"foo\\\n\n    \\nbar\"")? == Value.str_val("foo\nbar")
+    assert from_str("\"foo\\\r\n \tbar\"")? == Value.str_val("foobar")
+    assert from_str("\"foo\\\n\"")? == Value.str_val("foo")
+
+    // String continuation must NOT consume non-ASCII whitespace or VT/FF
+    let retained: str = "\u{a0}\u{b}\u{c}\u{85}\u{200e}\u{200f}\u{2028}\u{2029}"
+    let cont_src: str = "\"foo\\\n${retained}bar\""
+    assert from_str(cont_src)? == Value.str_val("foo${retained}bar")
+
+    // Raw strings
+    assert from_str("r\"Raw String\"")? == Value.str_val("Raw String")
+    assert from_str("r#\"Raw String\"#")? == Value.str_val("Raw String")
+    assert from_str("r##\"Contains \"#\"##")? == Value.str_val("Contains \"#")
+    assert from_str("r\"foo\\\n  bar\"")? == Value.str_val("foo\\\n  bar")
+
+    // Invalid escapes
+    assert expect_err("\"\\xf0\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\xf0\\x9f\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\xf0\\x9f\\x40\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\xff\\xff\\xff\\xff\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\u{}\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\u{D800}\"").code is .InvalidEscape { .. }
+    assert expect_err("\"\\u{110000}\"").code is .InvalidEscape { .. }
+    assert expect_err("\"foo\\\rbar\"").code is .InvalidEscape { .. }
+    assert expect_err("\"foo\\\n").code == .ExpectedStringEnd
+    assert expect_err("r#\"unterminated").code == .ExpectedStringEnd
+}
+
+test "byte strings raw byte strings chars and byte literals" {
+    assert from_str("b\"\\x01\\u{2}\\0\\x04\"")? == Value.bytes_val([1u8, 2u8, 0u8, 4u8])
+    assert from_str("b\"\\xf8\\xa1\\xa1\"")? == Value.bytes_val([0xF8u8, 0xA1u8, 0xA1u8])
+    assert from_str("b\"foo\\\n    bar\"")? == Value.bytes_val([102u8, 111u8, 111u8, 98u8, 97u8, 114u8])
+    assert from_str("br\"\"")? == Value.bytes_val([])
+    assert from_str("br#\"\"\"#")? == Value.bytes_val([34u8])
+    assert from_str("br\"foo\\\n  bar\"")? == Value.bytes_val(std.bytes.of_str("foo\\\n  bar"))
+
+    // `b`, `br`, `bq`, `brq` are identifiers, not byte strings
+    assert from_str("b")? == Value.enum_unit("b")
+    assert from_str("br")? == Value.enum_unit("br")
+    assert from_str("bq")? == Value.enum_unit("bq")
+    assert from_str("brq")? == Value.enum_unit("brq")
+
+    // Chars
+    assert from_str("'a'")? == Value.char_val('a')
+    assert from_str("'\\''")? == Value.char_val('\'')
+    assert from_str("'\"'")? == Value.char_val('"')
+    assert from_str("'\\x07'")? == Value.char_val(7u32)
+    assert from_str("'\\u{1F980}'")? == Value.char_val(0x1F980u32)
+    assert from_str("'Փ'")? == Value.char_val(0x0553u32)
+
+    assert expect_err("''").code == .ExpectedChar
+    let e_ap: RonError = expect_err("[''', 'a']")
+    assert e_ap.code == .ExpectedChar
+    assert e_ap.span.start.line == 1u64 && e_ap.span.start.col == 2u64 && e_ap.span.end.col == 4u64
+    assert expect_err("'''").code == .ExpectedChar
+    assert expect_err("''''").code == .ExpectedChar
+    assert expect_err("'\\xf0\\x9f\\xa6\\x80'").code is .InvalidEscape { .. }
+    assert expect_err("'\\\n'").code is .InvalidEscape { .. }
+
+    // Byte literals
+    assert from_str("b'A'")? == Value.uint(65u64)
+    assert from_str("b'\\xff'")? == Value.uint(255u64)
+    assert from_str("b'\\0'")? == Value.uint(0u64)
+    assert from_str("b'\\''")? == Value.uint(39u64)
+
+    let eb1: RonError = expect_err("b''")
+    assert eb1.code == .ExpectedByteLiteral
+    assert eb1.span.start.col == 1u64 && eb1.span.end.col == 4u64
+    let eb2: RonError = expect_err("b'''")
+    assert eb2.code == .ExpectedByteLiteral
+    assert eb2.span.start.col == 1u64 && eb2.span.end.col == 4u64
+    assert expect_err("b''''").code == .ExpectedByteLiteral
+    assert expect_err("b'\\u{0}'").code is .InvalidEscape { .. }
+    assert expect_err("b'🦀'").code == .ExpectedByteLiteral
+    assert expect_err("b'qq'").code == .ExpectedByteLiteral
+
+    // Error display formatting includes span and message
+    let disp: str = eb1.display()
+    assert disp == "1:1-1:4: Expected byte literal"
+}
+
+// --- Extensions & Document Attributes (`extensions.rs`, `522_explicit_struct_names.rs`) ---
+
+test "document attributes and extensions" {
+    let doc: Document = parse_document(
+        "#![enable(unwrap_newtypes, implicit_some,)]\n#![type = \"my::Type\"]\n#![schema = \"./s.ron\"]\n(a: 1)\n"
+    )?
+    assert doc.declared_extensions.contains(Extensions.unwrap_newtypes())
+    assert doc.declared_extensions.contains(Extensions.implicit_some())
+    assert !doc.declared_extensions.contains(Extensions.explicit_struct_names())
+    assert doc.value == Value.anon_struct([("a", Value.uint(1u64))])
+
+    assert expect_err("#![enable(does_not_exist)] ()").code == .NoSuchExtension { name: "does_not_exist" }
+    assert expect_err("#![enable(implicit_some unwrap_newtypes)] ()").code == .ExpectedComma
+    assert expect_err("#![bad] ()").code == .ExpectedAttribute
+    assert expect_err("#![enable(implicit_some) ()").code == .ExpectedAttributeEnd
+
+    // EXPLICIT_STRUCT_NAMES rejects anonymous structs both via document header and via Options
+    assert expect_err("#![enable(explicit_struct_names)] (a: 1)").code == .ExpectedStructName
+    let opts: Options = Options.default().with_default_extension(Extensions.explicit_struct_names())
+    assert expect_err_with("(a: 1, b: 2)", opts).code == .ExpectedStructName
+    assert from_str_with("Foo(a: 1, b: 2)", opts)? == Value.named_struct_fields("Foo", [("a", Value.uint(1u64)), ("b", Value.uint(2u64))])
+
+    // UNWRAP_VARIANT_NEWTYPES allows `Some(a: 1, b: true)` and `Some()`
+    let unwrapped_some: Value = from_str("#![enable(unwrap_variant_newtypes)] Some(a: 1, b: true)")?
+    assert unwrapped_some == Value.some(Value.anon_struct([("a", Value.uint(1u64)), ("b", Value.bool_val(true))]))
+    assert from_str("#![enable(unwrap_variant_newtypes)] Some()")? == Value.some(.Unit)
+}
+
+// --- Raw & Unicode Identifiers (`401_raw_identifier.rs`, `321_unicode_ident.rs`, `unicode.rs`) ---
+
+test "raw and unicode identifiers" {
+    let v: Value = from_str("r#Hello+World(\n    r#ab.cd-ef: true,\n    really_not_raw: 42,\n)")?
+    assert v == Value.named_struct_fields(
+        "Hello+World",
+        [("ab.cd-ef", Value.bool_val(true)), ("really_not_raw", Value.uint(42u64))],
+    )
+    assert from_str("r#Hello-World")? == Value.enum_unit("Hello-World")
+    assert from_str("r#true")? == Value.enum_unit("true")
+
+    assert from_str("(Äöß, 你好世界)")? == Value.tuple([Value.enum_unit("Äöß"), Value.enum_unit("你好世界")])
+    assert from_str("(__: ())")? == Value.anon_struct([("__", .Unit)])
+    assert from_str("שּׁȬSSSSSSSSSSR")? == Value.enum_unit("שּׁȬSSSSSSSSSSR")
+
+    assert expect_err("Hello-World").code == .SuggestRawIdentifier { ident: "Hello-World" }
+    assert expect_err("r#Hello+World(ab.cd-ef: true)").code == .SuggestRawIdentifier { ident: "ab.cd-ef" }
+    assert expect_err("(true: 4)").code == .ExpectedComma
+    assert expect_err("Struct(a: 1, a: 2)").code == .DuplicateStructField { field: "a" }
+}
+
+// --- Ranges (`601_support_for_number_ranges.rs`) ---
+
+test "numeric ranges all six forms and bases" {
+    assert from_str("0..5")? == Value.named_struct_fields("Range", [("start", Value.uint(0u64)), ("end", Value.uint(5u64))])
+    assert from_str("1..=3")? == Value.named_struct_fields("RangeInclusive", [("start", Value.uint(1u64)), ("end", Value.uint(3u64))])
+    assert from_str("0.6..4.3")? == Value.named_struct_fields("Range", [("start", Value.float(0.6)), ("end", Value.float(4.3))])
+    assert from_str("2..")? == Value.named_struct_fields("RangeFrom", [("start", Value.uint(2u64))])
+    assert from_str("..3")? == Value.named_struct_fields("RangeTo", [("end", Value.uint(3u64))])
+    assert from_str("..=3")? == Value.named_struct_fields("RangeToInclusive", [("end", Value.uint(3u64))])
+    assert from_str("..")? == Value.unit_struct("RangeFull")
+    assert from_str("0x0..0x5")? == Value.named_struct_fields("Range", [("start", Value.uint(0u64)), ("end", Value.uint(5u64))])
+    assert from_str("0b0000..0b0101")? == Value.named_struct_fields("Range", [("start", Value.uint(0u64)), ("end", Value.uint(5u64))])
+    assert from_str("b'A'..=b'Z'")? == Value.named_struct_fields("RangeInclusive", [("start", Value.uint(65u64)), ("end", Value.uint(90u64))])
+}
+
+// --- Trailing commas & error positions (`410_trailing_comma.rs`, `unicode.rs`) ---
+
+test "trailing commas and invalid utf8 positions" {
+    assert from_str("Some(1,)")? == Value.some(Value.uint(1u64))
+    assert from_str("(1, 2,)")? == Value.tuple([Value.uint(1u64), Value.uint(2u64)])
+    assert from_str("[1, 2,]")? == Value.seq([Value.uint(1u64), Value.uint(2u64)])
+    assert from_str("{1: false, 2: true,}")? == Value.map([(Value.uint(1u64), Value.bool_val(false)), (Value.uint(2u64), Value.bool_val(true))])
+    assert from_str("(a: 1, b: 2,)")? == Value.anon_struct([("a", Value.uint(1u64)), ("b", Value.uint(2u64))])
+    assert from_str("Foo(1,)")? == Value.named_tuple_struct("Foo", [Value.uint(1u64)])
+
+    assert expect_err("Some(1,,)").code == .ExpectedOptionEnd
+    assert expect_err("(1,2,,)").code == .UnexpectedChar { ch: ',' }
+    assert expect_err("[1,2,,]").code == .UnexpectedChar { ch: ',' }
+    assert expect_err("{1:false,2:true,,}").code == .UnexpectedChar { ch: ',' }
+    assert expect_err("(a:1,b:2,,)").code == .ExpectedIdentifier
+    assert expect_err("").code == .Eof
+
+    // Invalid UTF-8 position checks (`tests/unicode.rs`)
+    let bad1: [u8; 4] = [10u8, 97u8, 0xC0u8, 0u8]
+    let err1: RonError = try { let _ = from_bytes(bad1)?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert err1.code == .InvalidUtf8 { byte_offset: 2u64 }
+    assert err1.position.line == 2u64 && err1.position.col == 2u64 && err1.position.byte_offset == 2u64
+
+    let bad2: [u8; 3] = [10u8, 10u8, 0xC0u8]
+    let err2: RonError = try { let _ = from_bytes(bad2)?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert err2.code == .InvalidUtf8 { byte_offset: 2u64 }
+    assert err2.position.line == 3u64 && err2.position.col == 1u64
+}
+
+// --- Recursion limit (`307_stack_overflow.rs`) ---
+
+test "recursion limit protection" {
+    let b: std.text.Builder = std.text.Builder.with_capacity(600u64)
+    for _ in 0u64..200u64 { b.push_byte('{') }
+    assert expect_err(b.finish()).code == .ExceededRecursionLimit
+
+    let b2: std.text.Builder = std.text.Builder.with_capacity(600u64)
+    for _ in 0u64..200u64 { b2.push_str("A(") }
+    b2.push_str("()")
+    for _ in 0u64..200u64 { b2.push_byte(')') }
+    assert expect_err(b2.finish()).code == .ExceededRecursionLimit
+
+    // Custom recursion limit: depth 4 allowed, depth 5 rejected
+    let opts4: Options = Options.default().with_recursion_limit(4u64)
+    assert from_str_with("[[[[1]]]]", opts4)?.is_seq()
+    assert expect_err_with("[[[[[1]]]]]", opts4).code == .ExceededRecursionLimit
+
+    // Many shallow siblings must not exhaust recursion limit
+    let sib: std.text.Builder = std.text.Builder.with_capacity(1024u64)
+    sib.push_byte('[')
+    for i in 0u64..200u64 {
+        if i > 0u64 { sib.push_byte(',') }
+        sib.push_str("[1]")
+    }
+    sib.push_byte(']')
+    assert from_str_with(sib.finish(), opts4)?.len() == 200u64
+}
+
+// --- Linear-time regressions (`607_quadratic_float_parsing`, `609_quadratic_escaped_string_parsing`) ---
+
+test "many floats and many escapes parse cleanly in linear time" {
+    let fb: std.text.Builder = std.text.Builder.with_capacity(12000u64)
+    fb.push_byte('[')
+    for i in 0u64..1000u64 {
+        if i > 0u64 { fb.push_byte(',') }
+        fb.push_str("1234.5678")
+    }
+    fb.push_byte(']')
+    let fseq: Value = from_str(fb.finish())?
+    assert fseq.len() == 1000u64
+    assert fseq.at(999u64) == .Some(Value.float(1234.5678))
+
+    let sb: std.text.Builder = std.text.Builder.with_capacity(4200u64)
+    sb.push_byte('"')
+    for _ in 0u64..1000u64 {
+        sb.push_str("\\n\\t")
+    }
+    sb.push_byte('"')
+    let sval: Value = from_str(sb.finish())?
+    assert sval.len() == 2000u64
+}

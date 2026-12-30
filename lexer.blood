@@ -1,0 +1,355 @@
+/// Byte-slice 256-byte LUT scanner, UTF-8 decoding, Unicode XID classification,
+/// and RON whitespace / identifier / escape predicates.
+namespace ron
+
+// Bitmask constants for `RON_LUT` (256-byte ASCII lookup table).
+pub const CLS_BIN: u8 = 1u8
+pub const CLS_OCT: u8 = 2u8
+pub const CLS_DEC: u8 = 4u8
+pub const CLS_HEX: u8 = 8u8
+pub const CLS_WS: u8 = 16u8
+pub const CLS_IDENT_START: u8 = 32u8
+pub const CLS_IDENT_RAW_EXTRA: u8 = 64u8
+pub const CLS_FLOAT_EXTRA: u8 = 128u8
+
+// Combined masks for single-load predicates.
+priv const MASK_IDENT_CONT: u8 = 36u8   // CLS_IDENT_START | CLS_DEC
+priv const MASK_IDENT_RAW: u8 = 100u8   // CLS_IDENT_START | CLS_DEC | CLS_IDENT_RAW_EXTRA
+priv const MASK_FLOAT_CHAR: u8 = 132u8  // CLS_DEC | CLS_FLOAT_EXTRA
+
+/// 256-byte ASCII classification LUT for RON lexing (fits in 4 cache lines).
+/// - `0x09..=0x0D`, `0x20`: `CLS_WS` (16)
+/// - `'+'` (0x2B), `'-'` (0x2D), `'.'` (0x2E): `CLS_IDENT_RAW_EXTRA | CLS_FLOAT_EXTRA` (192)
+/// - `'0'..'1'` (0x30..0x31): `BIN | OCT | DEC | HEX` (15)
+/// - `'2'..'7'` (0x32..0x37): `OCT | DEC | HEX` (14)
+/// - `'8'..'9'` (0x38..0x39): `DEC | HEX` (12)
+/// - `'A'..'D'`, `'F'` (0x41..0x44, 0x46): `HEX | IDENT_START` (40)
+/// - `'E'` (0x45): `HEX | IDENT_START | FLOAT_EXTRA` (168)
+/// - `'G'..'Z'` (0x47..0x5A): `IDENT_START` (32)
+/// - `'_'` (0x5F): `IDENT_START | FLOAT_EXTRA` (160)
+/// - `'a'..'d'`, `'f'` (0x61..0x64, 0x66): `HEX | IDENT_START` (40)
+/// - `'e'` (0x65): `HEX | IDENT_START | FLOAT_EXTRA` (168)
+/// - `'g'..'z'` (0x67..0x7A): `IDENT_START` (32)
+pub const RON_LUT: [u8; 256] = [
+    // 0x00..0x0F
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,  16u8,  16u8,  16u8,  16u8,  16u8,   0u8,   0u8,
+    // 0x10..0x1F
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+     16u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8, 192u8,   0u8, 192u8, 192u8,   0u8,
+    // 0x30..0x3F: 0 1 2 3 4 5 6 7 8 9 : ; < = > ?
+     15u8,  15u8,  14u8,  14u8,  14u8,  14u8,  14u8,  14u8,
+     12u8,  12u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+    // 0x40..0x4F: @ A B C D E F G H I J K L M N O
+      0u8,  40u8,  40u8,  40u8,  40u8, 168u8,  40u8,  32u8,
+     32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,
+    // 0x50..0x5F: P Q R S T U V W X Y Z [ \ ] ^ _
+     32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,
+     32u8,  32u8,  32u8,   0u8,   0u8,   0u8,   0u8, 160u8,
+    // 0x60..0x6F: ` a b c d e f g h i j k l m n o
+      0u8,  40u8,  40u8,  40u8,  40u8, 168u8,  40u8,  32u8,
+     32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,
+    // 0x70..0x7F: p q r s t u v w x y z { | } ~ DEL
+     32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,  32u8,
+     32u8,  32u8,  32u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+    // 0x80..0xFF: non-ASCII UTF-8 bytes
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+      0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,   0u8,
+]
+
+@inline pub fn is_ascii_bin(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_BIN) != 0u8 }
+@inline pub fn is_ascii_oct(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_OCT) != 0u8 }
+@inline pub fn is_ascii_dec(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_DEC) != 0u8 }
+@inline pub fn is_ascii_hex(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_HEX) != 0u8 }
+@inline pub fn is_ascii_ws(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_WS) != 0u8 }
+@inline pub fn is_ascii_ident_start(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_IDENT_START) != 0u8 }
+@inline pub fn is_ascii_ident_cont(b: u8) -> bool { (RON_LUT[b.to_u64()] & MASK_IDENT_CONT) != 0u8 }
+@inline pub fn is_ascii_ident_raw(b: u8) -> bool { (RON_LUT[b.to_u64()] & MASK_IDENT_RAW) != 0u8 }
+@inline pub fn is_ascii_float_char(b: u8) -> bool { (RON_LUT[b.to_u64()] & MASK_FLOAT_CHAR) != 0u8 }
+@inline pub fn is_ascii_int_char(b: u8) -> bool { (RON_LUT[b.to_u64()] & CLS_HEX) != 0u8 || b == '_' }
+
+@inline
+pub fn is_ascii_cont_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Numeric value (`0..=15`) of an ASCII hex digit, or `255` otherwise.
+@inline
+pub fn hex_nibble_val(b: u8) -> u8 {
+    std.enc.HEX_VALUES[b.to_u64()]
+}
+
+/// Decodes one validated UTF-8 scalar at `bytes[pos]`, returning `(codepoint, byte_len)`.
+/// Assumes `bytes` is valid UTF-8 and `pos < bytes.len()`.
+@inline
+@overflow(wrap)
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = bytes.len()
+    if pos >= n { return (0u32, 0u64) }
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 < 0xE0u8 && pos + 1u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+        return (cp, 2u64)
+    }
+    if b0 < 0xF0u8 && pos + 2u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+            | ((b1.to_u32() & 0x3Fu32) << 6u32)
+            | (b2.to_u32() & 0x3Fu32)
+        return (cp, 3u64)
+    }
+    if pos + 3u64 < n {
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Returns byte length of one RON whitespace scalar at `bytes[pos]`, or `0` if not whitespace.
+/// Covers ASCII `' '`, `'\t'`, `'\n'`, `'\r'`, `0x0B`, `0x0C` plus Unicode `U+0085`,
+/// `U+200E`, `U+200F`, `U+2028`, `U+2029`.
+@inline
+pub fn match_ron_ws_at(bytes: [u8], pos: u64) -> u64 {
+    let n: u64 = bytes.len()
+    if pos >= n { return 0u64 }
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return if is_ascii_ws(b0) { 1u64 } else { 0u64 }
+    }
+    // U+0085 NEXT LINE: C2 85
+    if b0 == 0xC2u8 && pos + 1u64 < n && bytes[pos + 1u64] == 0x85u8 {
+        return 2u64
+    }
+    // U+200E (E2 80 8E), U+200F (E2 80 8F), U+2028 (E2 80 A8), U+2029 (E2 80 A9)
+    if b0 == 0xE2u8 && pos + 2u64 < n && bytes[pos + 1u64] == 0x80u8 {
+        let b2: u8 = bytes[pos + 2u64]
+        if b2 == 0x8Eu8 || b2 == 0x8Fu8 || b2 == 0xA8u8 || b2 == 0xA9u8 {
+            return 3u64
+        }
+    }
+    0u64
+}
+
+/// True iff every scalar of `s` is RON whitespace (used to validate `PrettyConfig`).
+pub fn is_all_ron_whitespace(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let step: u64 = match_ron_ws_at(b, i)
+        if step == 0u64 { return false }
+        i += step
+    }
+    true
+}
+
+/// Unicode XID_Start classifier (ASCII fast path + Unicode letter ranges).
+pub fn is_xid_start(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return (cp >= 0x41u32 && cp <= 0x5Au32) || (cp >= 0x61u32 && cp <= 0x7Au32)
+    }
+    // Latin-1 Supplement letters (excluding punctuation/symbols × U+00D7 and ÷ U+00F7)
+    if cp >= 0x00C0u32 && cp <= 0x00D6u32 { return true }
+    if cp >= 0x00D8u32 && cp <= 0x00F6u32 { return true }
+    if cp >= 0x00F8u32 && cp <= 0x02FFu32 { return true }
+    if cp == 0x00AAu32 || cp == 0x00B5u32 || cp == 0x00BAu32 { return true }
+    // Greek, Cyrillic, Armenian, Hebrew, Arabic, Syriac, Thaana, NKo, Indic, Thai, Georgian, etc.
+    if cp >= 0x0370u32 && cp <= 0x1FFFu32 {
+        // Reject Greek/General punctuation gaps inside 0x0370..0x1FFF
+        if cp == 0x037Eu32 || cp == 0x0387u32 || (cp >= 0x0589u32 && cp <= 0x058Fu32) { return false }
+        if cp >= 0x1680u32 && cp <= 0x1680u32 { return false }
+        return true
+    }
+    // Superscripts / Letterlike / Roman numerals / CJK & Hangul & Kana
+    if cp == 0x2102u32 || cp == 0x2107u32 || (cp >= 0x210Au32 && cp <= 0x2113u32) || cp == 0x2115u32
+        || (cp >= 0x2118u32 && cp <= 0x211Du32) || cp == 0x2124u32 || cp == 0x2126u32 || cp == 0x2128u32
+        || (cp >= 0x212Au32 && cp <= 0x2139u32) || (cp >= 0x213Cu32 && cp <= 0x213Fu32)
+        || (cp >= 0x2145u32 && cp <= 0x2149u32) || cp == 0x214Eu32 || (cp >= 0x2160u32 && cp <= 0x2188u32) {
+        return true
+    }
+    // Glagolitic, Latin Extended-C/D/E, Coptic, Tifinagh, Ethiopic
+    if cp >= 0x2C00u32 && cp <= 0x2FDFu32 { return true }
+    // Hiragana, Katakana, Bopomofo, Hangul, CJK Unified Ideographs + Extensions
+    if cp >= 0x3005u32 && cp <= 0x3007u32 { return true }
+    if cp >= 0x3021u32 && cp <= 0x3029u32 { return true }
+    if cp >= 0x3031u32 && cp <= 0x3035u32 { return true }
+    if cp >= 0x3038u32 && cp <= 0x303Cu32 { return true }
+    if cp >= 0x3041u32 && cp <= 0x3096u32 { return true }
+    if cp >= 0x309Du32 && cp <= 0x309Fu32 { return true }
+    if cp >= 0x30A1u32 && cp <= 0x30FAu32 { return true }
+    if cp >= 0x30FCu32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3105u32 && cp <= 0x312Fu32 { return true }
+    if cp >= 0x3131u32 && cp <= 0x318Eu32 { return true }
+    if cp >= 0x31A0u32 && cp <= 0x31BFu32 { return true }
+    if cp >= 0x31F0u32 && cp <= 0x31FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }
+    if cp >= 0x4E00u32 && cp <= 0xA48Cu32 { return true }
+    if cp >= 0xA4D0u32 && cp <= 0xA7FFu32 { return true }
+    if cp >= 0xA800u32 && cp <= 0xD7AFu32 { return true }
+    // CJK Compatibility Ideographs & Alphabetic Presentation Forms (includes U+FB2C `שּׁ`)
+    if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }
+    if cp >= 0xFB00u32 && cp <= 0xFD3Du32 { return true }
+    if cp >= 0xFD50u32 && cp <= 0xFDFBu32 { return true }
+    if cp >= 0xFE70u32 && cp <= 0xFEFCu32 { return true }
+    if cp >= 0xFF21u32 && cp <= 0xFF3Au32 { return true }
+    if cp >= 0xFF41u32 && cp <= 0xFF5Au32 { return true }
+    if cp >= 0xFF66u32 && cp <= 0xFFBEu32 { return true }
+    // Supplementary Multilingual Plane scripts & CJK Extensions B..I (excludes emoji 0x1F000..0x1FFFF)
+    if cp >= 0x10000u32 && cp <= 0x1E95Fu32 { return true }
+    if cp >= 0x20000u32 && cp <= 0x323AFu32 { return true }
+    false
+}
+
+/// Unicode XID_Continue classifier (ASCII fast path + XID_Start + combining marks/digits/connectors).
+pub fn is_xid_continue(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        return is_ascii_ident_cont(cp.to_u8())
+    }
+    if is_xid_start(cp) {
+        return true
+    }
+    // Combining Diacritical Marks & Extended/Supplement/Half Marks
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return true }
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true }
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true }
+    // Middle dot (U+00B7), connector punctuation (U+203F, U+2040, U+2054, U+FE33..34, U+FE4D..4F, U+FF3F)
+    if cp == 0x00B7u32 || cp == 0x203Fu32 || cp == 0x2040u32 || cp == 0x2054u32 || cp == 0xFF3Fu32 {
+        return true
+    }
+    // Fullwidth digits & katakana/hiragana marks
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return true }
+    if cp == 0x3099u32 || cp == 0x309Au32 { return true }
+    false
+}
+
+/// First scalar of a standard RON identifier: `'_'` or `XID_Start`.
+@inline
+pub fn is_ident_first_scalar(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        is_ascii_ident_start(cp.to_u8())
+    } else {
+        is_xid_start(cp)
+    }
+}
+
+/// Allowed scalar inside a raw RON identifier (`r#...`): `'.'`, `'+'`, `'-'`, or `XID_Continue`.
+@inline
+pub fn is_ident_raw_scalar(cp: u32) -> bool {
+    if cp < 0x80u32 {
+        is_ascii_ident_raw(cp.to_u8())
+    } else {
+        is_xid_continue(cp)
+    }
+}
+
+/// True iff `s` is a RON keyword that must be written with `r#` when used as an identifier.
+pub fn is_ron_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "Some" || s == "None"
+        || s == "inf" || s == "inff32" || s == "inff64"
+        || s == "NaN" || s == "NaNf32" || s == "NaNf64"
+}
+
+/// True iff `s` is non-empty and every scalar satisfies `is_ident_raw_scalar`.
+pub fn is_valid_raw_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, step): (u32, u64) = decode_utf8_at(b, i)
+        if !is_ident_raw_scalar(cp) { return false }
+        i += step
+    }
+    true
+}
+
+/// True iff valid identifier `s` requires the `r#` raw prefix when serialized.
+pub fn needs_raw_ident(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return true }
+    if is_ron_keyword(s) { return true }
+    let (first, step0): (u32, u64) = decode_utf8_at(b, 0u64)
+    if !is_ident_first_scalar(first) { return true }
+    let i: u64 = step0
+    while i < n {
+        let (cp, step): (u32, u64) = decode_utf8_at(b, i)
+        if !is_xid_continue(cp) { return true }
+        i += step
+    }
+    false
+}
+
+/// Bounded linear search for `".."` inside `bytes[start..end]` (O(end - start)).
+@inline
+pub fn find_double_dot(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start + 1u64 { return .None }
+    let lim: u64 = end - 1u64
+    let i: u64 = start
+    while i < lim {
+        if bytes[i] == '.' && bytes[i + 1u64] == '.' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// True iff non-ASCII Unicode scalar `cp >= 0x80` should be `\u{...}`-escaped in
+/// Rust `char::escape_debug` style (controls, format/invisible separators, private-use, nonchars).
+pub fn is_unicode_debug_escaped(cp: u32) -> bool {
+    // C1 controls & NBSP & soft hyphen
+    if cp >= 0x0080u32 && cp <= 0x00A0u32 { return true }
+    if cp == 0x00ADu32 { return true }
+    // General spaces / invisible format / line & paragraph separators
+    if cp >= 0x2000u32 && cp <= 0x200Fu32 { return true }
+    if cp >= 0x2028u32 && cp <= 0x202Fu32 { return true }
+    if cp >= 0x205Fu32 && cp <= 0x206Fu32 { return true }
+    // BOM / interlinear / noncharacters / Private Use Areas
+    if cp == 0xFEFFu32 { return true }
+    if cp >= 0xFFF9u32 && cp <= 0xFFFBu32 { return true }
+    if cp >= 0xE000u32 && cp <= 0xF8FFu32 { return true }
+    if cp >= 0xFDD0u32 && cp <= 0xFDEFu32 { return true }
+    if cp >= 0xF0000u32 { return true }
+    if (cp & 0xFFFFu32) >= 0xFFFEu32 { return true }
+    // Combining Diacritical Marks (escaped by Rust `char::escape_debug`)
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return true }
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true }
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true }
+    // Hangul filler / Mongolian / Ogham space / Tag characters
+    if cp == 0x1680u32 || cp == 0x180Eu32 || cp == 0x3000u32 { return true }
+    if cp >= 0xE0000u32 && cp <= 0xE01EFu32 { return true }
+    false
+}

@@ -1,0 +1,122 @@
+/// Unit tests for LUT lexer primitives, Unicode whitespace/XID classification,
+/// `Extensions` bitflags, `Options`, and 128-bit integer arithmetic.
+namespace ron
+
+test "lut ascii classification" {
+    assert is_ascii_bin('0')
+    assert is_ascii_bin('1')
+    assert !is_ascii_bin('2')
+    assert is_ascii_oct('7')
+    assert !is_ascii_oct('8')
+    assert is_ascii_dec('9')
+    assert !is_ascii_dec('a')
+    assert is_ascii_hex('a')
+    assert is_ascii_hex('F')
+    assert !is_ascii_hex('g')
+
+    assert is_ascii_ws(' ')
+    assert is_ascii_ws('\t')
+    assert is_ascii_ws('\n')
+    assert is_ascii_ws('\r')
+    assert is_ascii_ws(0x0Bu8)
+    assert is_ascii_ws(0x0Cu8)
+    assert !is_ascii_ws('a')
+
+    assert is_ascii_ident_start('A')
+    assert is_ascii_ident_start('z')
+    assert is_ascii_ident_start('_')
+    assert !is_ascii_ident_start('0')
+    assert is_ascii_ident_cont('0')
+    assert is_ascii_ident_raw('.')
+    assert is_ascii_ident_raw('+')
+    assert is_ascii_ident_raw('-')
+    assert !is_ascii_ident_raw(' ')
+
+    assert is_ascii_float_char('e')
+    assert is_ascii_float_char('E')
+    assert is_ascii_float_char('.')
+    assert is_ascii_float_char('+')
+    assert is_ascii_float_char('-')
+    assert is_ascii_float_char('_')
+    assert !is_ascii_float_char('f')
+}
+
+test "unicode ron whitespace matching" {
+    let ws_cases: str = " \t\n\r\u{b}\u{c}\u{85}\u{200e}\u{200f}\u{2028}\u{2029}"
+    assert is_all_ron_whitespace(ws_cases)
+    assert !is_all_ron_whitespace(" \u{a0} ")
+    assert !is_all_ron_whitespace("a")
+
+    let b: [u8] = "\u{85}\u{200e}\u{2028}x"
+    assert match_ron_ws_at(b, 0u64) == 2u64
+    assert match_ron_ws_at(b, 2u64) == 3u64
+    assert match_ron_ws_at(b, 5u64) == 3u64
+    assert match_ron_ws_at(b, 8u64) == 0u64
+}
+
+test "identifier validation and raw escaping" {
+    assert is_valid_raw_ident("foo_bar1")
+    assert is_valid_raw_ident("Hello+World")
+    assert is_valid_raw_ident("ab.cd-ef")
+    assert is_valid_raw_ident("Äöß")
+    assert is_valid_raw_ident("你好世界")
+    assert !is_valid_raw_ident("")
+    assert !is_valid_raw_ident("Hello World")
+    assert !is_valid_raw_ident("why+🦀+not")
+
+    assert !needs_raw_ident("foo_bar")
+    assert !needs_raw_ident("_ident")
+    assert !needs_raw_ident("Äöß")
+    assert !needs_raw_ident("你好世界")
+    assert needs_raw_ident("Hello+World")
+    assert needs_raw_ident("ab.cd-ef")
+    assert needs_raw_ident("true")
+    assert needs_raw_ident("false")
+    assert needs_raw_ident("Some")
+    assert needs_raw_ident("None")
+    assert needs_raw_ident("inf")
+    assert needs_raw_ident("NaN")
+    assert needs_raw_ident("123abc")
+}
+
+test "extensions bitflags and ident parsing" {
+    let empty: Extensions = Extensions.empty()
+    assert empty.is_empty()
+    assert !empty.contains(Extensions.unwrap_newtypes())
+
+    let all: Extensions = Extensions.all()
+    assert all.contains(Extensions.unwrap_newtypes())
+    assert all.contains(Extensions.implicit_some())
+    assert all.contains(Extensions.unwrap_variant_newtypes())
+    assert all.contains(Extensions.explicit_struct_names())
+
+    assert Extensions.from_ident("unwrap_newtypes") == .Some(Extensions.unwrap_newtypes())
+    assert Extensions.from_ident("implicit_some") == .Some(Extensions.implicit_some())
+    assert Extensions.from_ident("unwrap_variant_newtypes") == .Some(Extensions.unwrap_variant_newtypes())
+    assert Extensions.from_ident("explicit_struct_names") == .Some(Extensions.explicit_struct_names())
+    assert Extensions.from_ident("unknown") == .None
+
+    let pair: Extensions = Extensions.unwrap_newtypes().union(Extensions.implicit_some())
+    assert pair.contains(Extensions.unwrap_newtypes())
+    assert pair.contains(Extensions.implicit_some())
+    assert !pair.contains(Extensions.explicit_struct_names())
+    assert pair.difference(Extensions.unwrap_newtypes()) == Extensions.implicit_some()
+    assert pair.intersection(Extensions.implicit_some()) == Extensions.implicit_some()
+}
+
+test "int128 and uint128 boundaries and decimal formatting" {
+    assert INT128_ZERO.to_str() == "0"
+    assert INT128_ONE.to_str() == "1"
+    assert INT128_MIN.to_str() == "-170141183460469231731687303715884105728"
+    assert INT128_MAX.to_str() == "170141183460469231731687303715884105727"
+    assert UINT128_ZERO.to_str() == "0"
+    assert UINT128_MAX.to_str() == "340282366920938463463374607431768211455"
+
+    assert Int128.from_i64(std.i64.MIN).to_str() == "-9223372036854775808"
+    assert Int128.from_i64(std.i64.MAX).to_str() == "9223372036854775807"
+    assert Int128.from_i64(-42i64).to_i64() == .Some(-42i64)
+    assert Int128.from_u64(42u64).to_u64() == .Some(42u64)
+    assert INT128_MAX.to_i64() == .None
+    assert UINT128_MAX.to_u64() == .None
+    assert UInt128.from_u64(std.u64.MAX).to_u64() == .Some(std.u64.MAX)
+}

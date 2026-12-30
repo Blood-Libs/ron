@@ -1,0 +1,196 @@
+/// RON language extensions bitflags (`#![enable(...)]`) and parser/serializer options.
+namespace ron
+
+/// Bitmask for `unwrap_newtypes`.
+pub const EXT_UNWRAP_NEWTYPES: u32 = 1u32
+
+/// Bitmask for `implicit_some`.
+pub const EXT_IMPLICIT_SOME: u32 = 2u32
+
+/// Bitmask for `unwrap_variant_newtypes`.
+pub const EXT_UNWRAP_VARIANT_NEWTYPES: u32 = 4u32
+
+/// Bitmask for `explicit_struct_names`.
+pub const EXT_EXPLICIT_STRUCT_NAMES: u32 = 8u32
+
+/// Bitmask combining all supported RON extensions.
+pub const EXT_ALL: u32 = 15u32
+
+/// Default maximum nesting depth for parsing and serialization.
+pub const DEFAULT_RECURSION_LIMIT: u64 = 128u64
+
+/// Bitflags representing enabled RON extensions (`#![enable(...)]`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Extensions {
+    pub bits: u32,
+}
+
+@inline
+pub fn Extensions.empty() -> Extensions {
+    Extensions { bits: 0u32 }
+}
+
+@inline
+pub fn Extensions.all() -> Extensions {
+    Extensions { bits: EXT_ALL }
+}
+
+@inline
+pub fn Extensions.from_bits(bits: u32) -> Extensions {
+    Extensions { bits: bits & EXT_ALL }
+}
+
+@inline
+pub fn Extensions.unwrap_newtypes() -> Extensions {
+    Extensions { bits: EXT_UNWRAP_NEWTYPES }
+}
+
+@inline
+pub fn Extensions.implicit_some() -> Extensions {
+    Extensions { bits: EXT_IMPLICIT_SOME }
+}
+
+@inline
+pub fn Extensions.unwrap_variant_newtypes() -> Extensions {
+    Extensions { bits: EXT_UNWRAP_VARIANT_NEWTYPES }
+}
+
+@inline
+pub fn Extensions.explicit_struct_names() -> Extensions {
+    Extensions { bits: EXT_EXPLICIT_STRUCT_NAMES }
+}
+
+/// Parses a single RON extension name (matching `#![enable(<ident>)]`).
+pub fn Extensions.from_ident(ident: str) -> Option<Extensions> {
+    if ident == "unwrap_newtypes" {
+        .Some(Extensions { bits: EXT_UNWRAP_NEWTYPES })
+    } else if ident == "implicit_some" {
+        .Some(Extensions { bits: EXT_IMPLICIT_SOME })
+    } else if ident == "unwrap_variant_newtypes" {
+        .Some(Extensions { bits: EXT_UNWRAP_VARIANT_NEWTYPES })
+    } else if ident == "explicit_struct_names" {
+        .Some(Extensions { bits: EXT_EXPLICIT_STRUCT_NAMES })
+    } else {
+        .None
+    }
+}
+
+@inline
+pub fn Extensions.is_empty(e: Extensions) -> bool {
+    e.bits == 0u32
+}
+
+@inline
+pub fn Extensions.contains(e: Extensions, other: Extensions) -> bool {
+    (e.bits & other.bits) == other.bits
+}
+
+@inline
+pub fn Extensions.intersects(e: Extensions, other: Extensions) -> bool {
+    (e.bits & other.bits) != 0u32
+}
+
+@inline
+pub fn Extensions.union(e: Extensions, other: Extensions) -> Extensions {
+    Extensions { bits: (e.bits | other.bits) & EXT_ALL }
+}
+
+@inline
+pub fn Extensions.intersection(e: Extensions, other: Extensions) -> Extensions {
+    Extensions { bits: e.bits & other.bits }
+}
+
+@inline
+pub fn Extensions.difference(e: Extensions, other: Extensions) -> Extensions {
+    Extensions { bits: e.bits & (~other.bits & EXT_ALL) }
+}
+
+@inline
+pub fn Extensions.insert(mut e: Extensions, other: Extensions) {
+    e.bits = (e.bits | other.bits) & EXT_ALL
+}
+
+@inline
+pub fn Extensions.remove(mut e: Extensions, other: Extensions) {
+    e.bits = e.bits & (~other.bits & EXT_ALL)
+}
+
+impl std.Default for Extensions {
+    fn default() -> Self {
+        Extensions.empty()
+    }
+}
+
+impl std.Show for Extensions {
+    fn show(x: Self, mut s: str) {
+        s.push("Extensions(")
+        let first: bool = true
+        if (x.bits & EXT_UNWRAP_NEWTYPES) != 0u32 {
+            s.push("unwrap_newtypes")
+            first = false
+        }
+        if (x.bits & EXT_IMPLICIT_SOME) != 0u32 {
+            if !first { s.push(" | ") }
+            s.push("implicit_some")
+            first = false
+        }
+        if (x.bits & EXT_UNWRAP_VARIANT_NEWTYPES) != 0u32 {
+            if !first { s.push(" | ") }
+            s.push("unwrap_variant_newtypes")
+            first = false
+        }
+        if (x.bits & EXT_EXPLICIT_STRUCT_NAMES) != 0u32 {
+            if !first { s.push(" | ") }
+            s.push("explicit_struct_names")
+        }
+        s.push(")")
+    }
+}
+
+/// Roundtrip parser and serializer configuration options.
+@derive(Copy, Eq, std.Show)
+pub struct Options {
+    pub default_extensions: Extensions,
+    pub recursion_limit: Option<u64>,
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        default_extensions: Extensions.empty(),
+        recursion_limit: .Some(DEFAULT_RECURSION_LIMIT),
+    }
+}
+
+impl std.Default for Options {
+    fn default() -> Self {
+        Options.default()
+    }
+}
+
+pub fn Options.with_default_extension(opts: Options, ext: Extensions) -> Options {
+    Options {
+        default_extensions: opts.default_extensions.union(ext),
+        recursion_limit: opts.recursion_limit,
+    }
+}
+
+pub fn Options.without_default_extension(opts: Options, ext: Extensions) -> Options {
+    Options {
+        default_extensions: opts.default_extensions.difference(ext),
+        recursion_limit: opts.recursion_limit,
+    }
+}
+
+pub fn Options.with_recursion_limit(opts: Options, limit: u64) -> Options {
+    Options {
+        default_extensions: opts.default_extensions,
+        recursion_limit: .Some(limit),
+    }
+}
+
+pub fn Options.without_recursion_limit(opts: Options) -> Options {
+    Options {
+        default_extensions: opts.default_extensions,
+        recursion_limit: .None,
+    }
+}

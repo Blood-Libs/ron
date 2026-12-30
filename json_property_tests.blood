@@ -1,0 +1,230 @@
+/// Tests for JSON <-> RON conversion, ergonomic `Value` navigation, and `std.Tape`
+/// property-based roundtrip + fuzz resilience tests.
+namespace ron
+
+test "json to ron and ron to json bridge" {
+    let json_in: str = "{\"name\":\"Blood\",\"version\":1,\"active\":true,\"pi\":3.14,\"tags\":[\"fast\",\"pure\"],\"meta\":{\"empty\":null,\"neg\":-42}}"
+    let ron_val: Value = from_json_string(json_in)?
+    assert ron_val.field("name") == .Some(Value.str_val("Blood"))
+    assert ron_val.field("version") == .Some(Value.uint(1u64))
+    assert ron_val.field("active") == .Some(Value.bool_val(true))
+    assert ron_val.get_path("tags.1") == .Some(Value.str_val("pure"))
+    assert ron_val.get_path("meta.empty") == .Some(Value.none())
+    assert ron_val.get_path("meta.neg") == .Some(Value.int(-42i64))
+
+    let json_out: str = to_json_string(ron_val)?
+    assert json_out == json_in
+
+    // RON struct/enum/tuple/option -> JSON
+    let ron_src: str = "Config(host: \"localhost\", port: 8080, mode: Fast, coords: (10, 20), note: Some(\"ok\"), extra: None, raw: b\"AB\")"
+    let json_from_ron: str = ron_to_json(ron_src)?
+    assert json_from_ron == "{\"host\":\"localhost\",\"port\":8080,\"mode\":\"Fast\",\"coords\":[10,20],\"note\":\"ok\",\"extra\":null,\"raw\":[65,66]}"
+
+    // JSON -> pretty RON -> parse -> JSON roundtrip
+    let pretty_ron: str = json_to_ron_pretty(json_in, PrettyConfig.new())?
+    let json_rt: str = ron_to_json(pretty_ron)?
+    assert json_rt == json_in
+
+    let compact_ron: str = json_to_ron(json_in)?
+    assert ron_to_json(compact_ron)? == json_in
+
+    let pretty_json: str = to_json_string_pretty(ron_val)?
+    assert from_json_string(pretty_json)? == ron_val
+
+    // Direct `std.json.Value` conversion roundtrip
+    let jv: std.json.Value = to_json_value(ron_val)?
+    assert from_json_value(jv)? == ron_val
+
+    // Non-finite floats convert to JSON null
+    assert to_json_string(Value.float(std.f64.NAN))? == "null"
+    assert to_json_string(Value.float(std.f64.from_bits(std.f64.INF)))? == "null"
+}
+
+test "ergonomic value navigation and extension views" {
+    let cfg: Value = from_str(
+        "GameConfig(\n    window: (size: (1920, 1080), title: \"Engine\"),\n    audio: Some(Volume(80)),\n    scores: {\"alice\": 100, \"bob\": 200},\n)"
+    )?
+    assert cfg.struct_name() == .Some("GameConfig")
+    assert cfg.get_path("window.size.0") == .Some(Value.uint(1920u64))
+    assert cfg.get_path("window.size.1") == .Some(Value.uint(1080u64))
+    assert cfg.get_path("window.title") == .Some(Value.str_val("Engine"))
+    assert cfg.get_path("scores.bob") == .Some(Value.uint(200u64))
+    assert cfg.get_path("missing.path") == .None
+
+    let audio: view Value = cfg.field("audio") ?? Value.unit()
+    assert audio.is_some()
+    let opt_view: Option<Option<view Value>> = audio.as_option_view()
+    assert opt_view is .Some(.Some(_))
+    if opt_view is .Some(.Some(vol)) {
+        assert vol.unwrap_newtype_view() == Value.uint(80u64)
+    }
+
+    // Extension-aware `as_option_with` with `IMPLICIT_SOME`
+    let plain: Value = Value.uint(7u64)
+    assert plain.as_option_with(Extensions.empty()) == .None
+    assert plain.as_option_with(Extensions.implicit_some()) is .Some(.Some(_))
+}
+
+// --- `std.Tape` Property-Based Generators & Tests ---
+
+priv fn gen_ident(mut t: std.Tape) -> str {
+    let kind: u64 = t.pick(6u64)
+    if kind == 0u64 { return "alpha" }
+    if kind == 1u64 { return "beta_2" }
+    if kind == 2u64 { return "Item" }
+    if kind == 3u64 { return "r_field" }
+    if kind == 4u64 { return "raw+id" }
+    "true"
+}
+
+priv fn gen_string(mut t: std.Tape) -> str {
+    let len: u64 = t.pick(12u64)
+    let b: std.text.Builder = std.text.Builder.with_capacity(len * 2u64)
+    for _ in 0u64..len {
+        let pick: u64 = t.pick(16u64)
+        if pick < 6u64 {
+            b.push_byte(97u8 + pick.to_u8())
+        } else if pick == 6u64 {
+            b.push_byte('"')
+        } else if pick == 7u64 {
+            b.push_byte('\\')
+        } else if pick == 8u64 {
+            b.push_byte('#')
+        } else if pick == 9u64 {
+            b.push_byte('\n')
+        } else if pick == 10u64 {
+            b.push_byte('\t')
+        } else if pick == 11u64 {
+            b.push_byte('\'')
+        } else if pick == 12u64 {
+            b.push_byte(0u8)
+        } else if pick == 13u64 {
+            b.push_str("é")
+        } else if pick == 14u64 {
+            b.push_str("🦀")
+        } else {
+            b.push_byte(' ')
+        }
+    }
+    b.finish()
+}
+
+priv fn gen_value(mut t: std.Tape, depth: u64) -> Value {
+    let tag: u64 = if depth == 0u64 { t.pick(8u64) } else { t.pick(14u64) }
+    if tag == 0u64 { return .Unit }
+    if tag == 1u64 { return .Bool(t.pick(2u64) == 1u64) }
+    if tag == 2u64 {
+        let ckind: u64 = t.pick(6u64)
+        let cp: u32 = if ckind == 0u64 { 'a' }
+            else if ckind == 1u64 { '\'' }
+            else if ckind == 2u64 { '"' }
+            else if ckind == 3u64 { '\n' }
+            else if ckind == 4u64 { 0u32 }
+            else { 0x1F980u32 }
+        return .Char(cp)
+    }
+    if tag == 3u64 { return Value.uint(t.pick(100000u64)) }
+    if tag == 4u64 { return Value.int(0i64 - (t.pick(100000u64) + 1u64).to_i64()) }
+    if tag == 5u64 {
+        let fkind: u64 = t.pick(6u64)
+        if fkind == 0u64 { return Value.float(0.0) }
+        if fkind == 1u64 { return Value.float(std.f64.from_bits(std.f64.SIGN)) }
+        if fkind == 2u64 { return Value.float(3.141592653589793) }
+        if fkind == 3u64 { return Value.float(std.f64.from_bits(std.f64.INF)) }
+        if fkind == 4u64 { return Value.float(std.f64.from_bits(std.f64.SIGN | std.f64.INF)) }
+        return Value.float(std.f64.NAN)
+    }
+    if tag == 6u64 { return Value.str_val(gen_string(mut t)) }
+    if tag == 7u64 {
+        let blen: u64 = t.pick(8u64)
+        let bs: Vec<u8> = Vec.with_capacity<u8>(blen)
+        for _ in 0u64..blen {
+            bs.push(t.pick(256u64).to_u8())
+        }
+        return Value.bytes_val(move bs)
+    }
+    if tag == 8u64 {
+        return if t.pick(2u64) == 0u64 { Value.none() } else { Value.some(gen_value(mut t, depth - 1u64)) }
+    }
+    if tag == 9u64 {
+        let n: u64 = t.pick(4u64)
+        let items: Vec<Value> = Vec.with_capacity<Value>(n)
+        for _ in 0u64..n { items.push(gen_value(mut t, depth - 1u64)) }
+        return Value.seq(move items)
+    }
+    if tag == 10u64 {
+        let n: u64 = t.pick(3u64) + 1u64
+        let items: Vec<Value> = Vec.with_capacity<Value>(n)
+        for _ in 0u64..n { items.push(gen_value(mut t, depth - 1u64)) }
+        return Value.tuple(move items)
+    }
+    if tag == 11u64 {
+        let n: u64 = t.pick(3u64)
+        let entries: Vec<(Value, Value)> = Vec.with_capacity<(Value, Value)>(n)
+        for _ in 0u64..n {
+            let k: Value = gen_value(mut t, 0u64)
+            let v: Value = gen_value(mut t, depth - 1u64)
+            entries.push((move k, move v))
+        }
+        return Value.map(move entries)
+    }
+    if tag == 12u64 {
+        let f1: Value = gen_value(mut t, depth - 1u64)
+        let f2: Value = gen_value(mut t, depth - 1u64)
+        return Value.anon_struct([("x", move f1), ("y", move f2)])
+    }
+    // Named struct or unit enum variant
+    let name: str = gen_ident(mut t)
+    if t.pick(2u64) == 0u64 {
+        return Value.enum_unit(move name)
+    }
+    let f1: Value = gen_value(mut t, depth - 1u64)
+    Value.named_struct_fields(move name, [("val", move f1)])
+}
+
+test "property compact and pretty roundtrip" (seed: u64, mut t: std.Tape) {
+    let v: Value = gen_value(mut t, 3u64)
+    let compact: str = to_string(v)?
+    let rt_compact: Value = from_str(compact)?
+    assert rt_compact == v
+
+    let cfg: PrettyConfig = PrettyConfig.new()
+        .with_compact_arrays(t.pick(2u64) == 1u64)
+        .with_compact_structs(t.pick(2u64) == 1u64)
+        .with_compact_maps(t.pick(2u64) == 1u64)
+        .with_separate_tuple_members(t.pick(2u64) == 1u64)
+        .with_enumerate_arrays(t.pick(2u64) == 1u64)
+        .with_escape_strings(t.pick(2u64) == 1u64)
+    let pretty: str = to_string_pretty(v, cfg)?
+    let rt_pretty: Value = from_str(pretty)?
+    assert rt_pretty == v
+}
+
+test "property arbitrary bytes never trap parser" (seed: u64, mut t: std.Tape) {
+    let len: u64 = t.pick(48u64)
+    let bs: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0u64..len {
+        let kind: u64 = t.pick(12u64)
+        let b: u8 = if kind == 0u64 { '(' }
+            else if kind == 1u64 { ')' }
+            else if kind == 2u64 { '[' }
+            else if kind == 3u64 { ']' }
+            else if kind == 4u64 { '{' }
+            else if kind == 5u64 { '}' }
+            else if kind == 6u64 { '"' }
+            else if kind == 7u64 { '\\' }
+            else if kind == 8u64 { '/' }
+            else if kind == 9u64 { '*' }
+            else if kind == 10u64 { '#' }
+            else { t.pick(256u64).to_u8() }
+        bs.push(b)
+    }
+    let parsed: bool = try {
+        let v: Value = from_bytes(bs.view_of())?
+        let _: str = to_string(v)?
+        true
+    } catch {
+        RonError { .. } => false,
+    }
+    assert parsed || !parsed
+}

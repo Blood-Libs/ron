@@ -1,0 +1,263 @@
+/// Comprehensive serializer tests covering compact & pretty formatting, all `PrettyConfig`
+/// options, string/char/byte escaping, raw fallback, extensions, ranges, and recursion limits.
+namespace ron
+
+test "compact serialization primitives and containers" {
+    assert to_string(.Unit)? == "()"
+    assert to_string(.Bool(true))? == "true"
+    assert to_string(.Bool(false))? == "false"
+    assert to_string(.Char('a'))? == "'a'"
+    assert to_string(.Char('"'))? == "'\"'"
+    assert to_string(.Char('\''))? == "'\\''"
+    assert to_string(.Char('\n'))? == "'\\n'"
+    assert to_string(.Char(7u32))? == "'\\u{7}'"
+    assert to_string(.Char(0x7Fu32))? == "'\\u{7f}'"
+    assert to_string(.Char(0x2028u32))? == "'\\u{2028}'"
+    assert to_string(.Char(0x2660u32))? == "'♠'"
+
+    assert to_string(Value.uint(42u64))? == "42"
+    assert to_string(Value.int(-42i64))? == "-42"
+    assert to_string(Value.float(1.0))? == "1.0"
+    assert to_string(Value.float(std.f64.from_bits(std.f64.SIGN)))? == "-0.0"
+    assert to_string(Value.float(1e300))? == "1e300"
+    assert to_string(Value.float(std.f64.from_bits(std.f64.INF)))? == "inf"
+    assert to_string(Value.float(std.f64.from_bits(std.f64.SIGN | std.f64.INF)))? == "-inf"
+    assert to_string(Value.float(std.f64.NAN))? == "NaN"
+    assert to_string(Value.float(std.f64.from_bits(std.f64.NAN.to_bits() | std.f64.SIGN)))? == "-NaN"
+
+    assert to_string(Value.str_val("String"))? == "\"String\""
+    assert to_string(Value.str_val("\u{7}"))? == "\"\\u{7}\""
+    assert to_string(Value.str_val("♠ßäöü"))? == "\"♠ßäöü\""
+    assert to_string(Value.bytes_val([1u8, 2u8, 0u8, 4u8]))? == "b\"\\x01\\x02\\x00\\x04\""
+    assert to_string(Value.none())? == "None"
+    assert to_string(Value.some(Value.char_val('c')))? == "Some('c')"
+    assert to_string(Value.seq([Value.uint(1u64), Value.float(2.0)]))? == "[1,2.0]"
+    assert to_string(Value.map([(Value.char_val('a'), Value.uint(1u64)), (Value.char_val('b'), Value.float(2.0))]))? == "{'a':1,'b':2.0}"
+    assert to_string(Value.anon_struct([("a", Value.uint(4u64)), ("b", Value.uint(2u64))]))? == "(a:4,b:2)"
+    assert to_string(Value.named_struct_fields("Point", [("x", Value.float(1.0)), ("y", Value.float(2.0))]))? == "Point(x:1.0,y:2.0)"
+}
+
+test "pretty serialization arrays structs maps and enumerate_arrays" {
+    let arr: Value = Value.seq([.Unit, .Unit, .Unit])
+    assert to_string_pretty(arr, PrettyConfig.new())? == "[\n    (),\n    (),\n    (),\n]"
+    assert to_string_pretty(arr, PrettyConfig.new().with_compact_arrays(true))? == "[(), (), ()]"
+    assert to_string_pretty(arr, PrettyConfig.new().with_compact_arrays(true).with_separator(""))? == "[(),(),()]"
+
+    let s: Value = Value.anon_struct([("a", Value.uint(4u64)), ("b", Value.uint(2u64))])
+    assert to_string_pretty(s, PrettyConfig.new())? == "(\n    a: 4,\n    b: 2,\n)"
+    assert to_string_pretty(s, PrettyConfig.new().with_compact_structs(true))? == "(a: 4, b: 2)"
+
+    let m: Value = Value.map([(Value.str_val("a"), Value.uint(4u64)), (Value.str_val("b"), Value.uint(2u64))])
+    assert to_string_pretty(m, PrettyConfig.new())? == "{\n    \"a\": 4,\n    \"b\": 2,\n}"
+    assert to_string_pretty(m, PrettyConfig.new().with_compact_maps(true))? == "{\"a\": 4, \"b\": 2}"
+
+    // `tests/289_enumerate_arrays.rs`
+    let nested: Value = Value.seq([
+        Value.none(),
+        Value.some(Value.seq([])),
+        Value.some(Value.seq([Value.uint(42u64)])),
+        Value.some(Value.seq([Value.uint(4u64), Value.uint(2u64)])),
+        Value.none(),
+    ])
+    let enum_pretty: str = to_string_pretty(nested, PrettyConfig.new().with_enumerate_arrays(true))?
+    assert enum_pretty == "[\n    /*[0]*/ None,\n    /*[1]*/ Some([]),\n    /*[2]*/ Some([\n        /*[0]*/ 42,\n    ]),\n    /*[3]*/ Some([\n        /*[0]*/ 4,\n        /*[1]*/ 2,\n    ]),\n    /*[4]*/ None,\n]"
+    assert from_str(enum_pretty)? == nested
+
+    let enum_compact: str = to_string_pretty(nested, PrettyConfig.new().with_enumerate_arrays(true).with_compact_arrays(true))?
+    assert enum_compact == "[/*[0]*/ None, /*[1]*/ Some([]), /*[2]*/ Some([/*[0]*/ 42]), /*[3]*/ Some([/*[0]*/ 4, /*[1]*/ 2]), /*[4]*/ None]"
+    assert from_str(enum_compact)? == nested
+}
+
+test "pretty depth_limit separate_tuple_members struct_names and custom indentor" {
+    // `tests/depth_limit.rs`
+    let cfg_val: Value = Value.anon_struct([
+        ("float", Value.tuple([Value.float(2.18), Value.float(-1.1)])),
+        ("tuple", Value.tuple([.Unit, Value.bool_val(false)])),
+        ("map", Value.map([(Value.uint(8u64), Value.char_val('1'))])),
+        ("nested", Value.anon_struct([("a", Value.str_val("a")), ("b", Value.char_val('b'))])),
+        ("var", Value.enum_tuple("A", [Value.uint(255u64), Value.str_val("")])),
+        ("array", Value.seq([.Unit, .Unit, .Unit])),
+    ])
+    let pretty: PrettyConfig = PrettyConfig.new()
+        .with_depth_limit(1u64)
+        .with_separate_tuple_members(true)
+        .with_enumerate_arrays(true)
+    let out: str = to_string_pretty(cfg_val, pretty)?
+    assert out == "(\n    float: (2.18, -1.1),\n    tuple: ((), false),\n    map: {8: '1'},\n    nested: (a: \"a\", b: 'b'),\n    var: A(255, \"\"),\n    array: [(), (), ()],\n)"
+
+    // `struct_names: false` strips names from `NamedStruct`
+    let pt: Value = Value.named_struct_fields("Point", [("x", Value.float(1.0)), ("y", Value.float(2.0))])
+    assert to_string_pretty(pt, PrettyConfig.new().with_struct_names(true))? == "Point(\n    x: 1.0,\n    y: 2.0,\n)"
+    assert to_string_pretty(pt, PrettyConfig.new().with_struct_names(false))? == "(\n    x: 1.0,\n    y: 2.0,\n)"
+
+    // Custom indentor + CRLF newline
+    assert to_string_pretty(pt, PrettyConfig.new().with_indentor("\t").with_new_line("\r\n"))? == "Point(\r\n\tx: 1.0,\r\n\ty: 2.0,\r\n)"
+
+    // `separate_tuple_members` inside `compact_arrays` (`tests/240_array_pretty.rs`)
+    let pairs: Value = Value.seq([
+        Value.tuple([Value.uint(1u64), Value.uint(2u64)]),
+        Value.tuple([Value.uint(3u64), Value.uint(4u64)]),
+    ])
+    assert to_string_pretty(pairs, PrettyConfig.new().with_separate_tuple_members(true).with_compact_arrays(true))? == "[(\n    1,\n    2,\n), (\n    3,\n    4,\n)]"
+}
+
+test "escape_strings false raw strings and raw byte strings" {
+    let raw_cfg: PrettyConfig = PrettyConfig.new().with_escape_strings(false)
+    assert to_string_pretty(Value.str_val("a\nb"), raw_cfg)? == "\"a\nb\""
+    assert to_string_pretty(Value.str_val("\""), raw_cfg)? == "r#\"\"\"#"
+    assert to_string_pretty(Value.str_val("\"#"), raw_cfg)? == "r##\"\"#\"##"
+    assert to_string_pretty(Value.str_val("#\"##"), raw_cfg)? == "r###\"#\"##\"###"
+    assert to_string_pretty(Value.bytes_val(std.bytes.of_str("\"")), raw_cfg)? == "br#\"\"\"#"
+    assert to_string_pretty(Value.bytes_val(std.bytes.of_str("\\")), raw_cfg)? == "br#\"\\\"#"
+    // Non-UTF-8 bytes fall back to escaped `b"..."` even with `escape_strings: false`
+    assert to_string_pretty(Value.bytes_val([123u8, 0u8, 0xD6u8]), raw_cfg)? == "b\"{\\x00\\xd6\""
+
+    // `tests/425_escape_strings.rs` exact `char::escape_debug` parity
+    assert to_string(Value.str_val("tab\there, quote\" apostrophe' backslash\\ end"))? == "\"tab\\there, quote\\\" apostrophe\\' backslash\\\\ end\""
+    assert to_string(Value.str_val("\u{0}\u{7}\u{7f}\u{80}\u{a0} control"))? == "\"\\0\\u{7}\\u{7f}\\u{80}\\u{a0} control\""
+    assert to_string(Value.str_val("é中😀 multi-byte"))? == "\"é中😀 multi-byte\""
+    assert to_string(Value.str_val("e\u{301} \u{200b}\u{feff}\u{2028}\u{e000}"))? == "\"e\\u{301} \\u{200b}\\u{feff}\\u{2028}\\u{e000}\""
+}
+
+test "extensions serialization headers and transformations" {
+    // `IMPLICIT_SOME` with nested `Some(None)` backtracking
+    let is_cfg: PrettyConfig = PrettyConfig.new().with_extensions(Extensions.implicit_some())
+    assert to_string_pretty(Value.some(Value.uint(5u64)), is_cfg)? == "#![enable(implicit_some)]\n5"
+    assert to_string_pretty(Value.none(), is_cfg)? == "#![enable(implicit_some)]\nNone"
+    assert to_string_pretty(Value.some(Value.none()), is_cfg)? == "#![enable(implicit_some)]\nSome(None)"
+    assert to_string_pretty(Value.some(Value.some(Value.none())), is_cfg)? == "#![enable(implicit_some)]\nSome(Some(None))"
+    assert to_string_pretty(Value.some(Value.some(Value.uint(5u64))), is_cfg)? == "#![enable(implicit_some)]\n5"
+
+    // Default extensions in Options omit redundant `#![enable(...)]` header
+    let opts_is: Options = Options.default().with_default_extension(Extensions.implicit_some())
+    assert opts_is.to_string(Value.some(Value.uint(42u64)))? == "42"
+
+    // `UNWRAP_NEWTYPES`
+    let nt: Value = Value.named_tuple_struct("NewType", [Value.float(0.5)])
+    let opts_nt: Options = Options.default().with_default_extension(Extensions.unwrap_newtypes())
+    assert opts_nt.to_string(nt)? == "0.5"
+
+    // `UNWRAP_VARIANT_NEWTYPES` + `EXPLICIT_STRUCT_NAMES` (`tests/522_explicit_struct_names.rs`)
+    let foo: Value = Value.named_struct_fields("Foo", [
+        ("id", Value.named_tuple_struct("Id", [Value.uint(3u64)])),
+        ("position", Value.named_tuple_struct("Position", [Value.float(0.0), Value.float(8.72)])),
+        ("query", Value.enum_tuple("Creature", [Value.named_tuple_struct("Id", [Value.uint(4u64)])])),
+    ])
+    let cfg522: PrettyConfig = PrettyConfig.new()
+        .with_extensions(Extensions.explicit_struct_names().union(Extensions.unwrap_variant_newtypes()))
+    let out522: str = to_string_pretty(foo, cfg522)?
+    assert out522 == "#![enable(unwrap_variant_newtypes)]\n#![enable(explicit_struct_names)]\nFoo(\n    id: Id(3),\n    position: Position(0.0, 8.72),\n    query: Creature(4),\n)"
+    assert from_str(out522)?.field("id") == .Some(Value.named_tuple_struct("Id", [Value.uint(3u64)]))
+
+    // All 6 compact range serializations + roundtrip
+    let rng_cfg: PrettyConfig = PrettyConfig.new().with_compact_ranges(true)
+    let r_ex: Value = Value.named_struct_fields("Range", [("start", Value.uint(0u64)), ("end", Value.uint(5u64))])
+    let r_in: Value = Value.named_struct_fields("RangeInclusive", [("start", Value.uint(1u64)), ("end", Value.uint(3u64))])
+    let r_fr: Value = Value.named_struct_fields("RangeFrom", [("start", Value.uint(2u64))])
+    let r_to: Value = Value.named_struct_fields("RangeTo", [("end", Value.uint(3u64))])
+    let r_ti: Value = Value.named_struct_fields("RangeToInclusive", [("end", Value.uint(3u64))])
+    let r_fu: Value = Value.unit_struct("RangeFull")
+    assert to_string_pretty(r_ex, rng_cfg)? == "0..5"
+    assert to_string_pretty(r_in, rng_cfg)? == "1..=3"
+    assert to_string_pretty(r_fr, rng_cfg)? == "2.."
+    assert to_string_pretty(r_to, rng_cfg)? == "..3"
+    assert to_string_pretty(r_ti, rng_cfg)? == "..=3"
+    assert to_string_pretty(r_fu, rng_cfg)? == ".."
+    assert from_str("0..5")? == r_ex
+    assert from_str("1..=3")? == r_in
+    assert from_str("2..")? == r_fr
+    assert from_str("..3")? == r_to
+    assert from_str("..=3")? == r_ti
+    assert from_str("..")? == r_fu
+
+    // Direct buffer serialization (`to_bytes_into` and `to_builder_into`) & `Options` methods
+    let bytes_out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    to_bytes_into(r_in, mut bytes_out)?
+    assert bytes_out.view_of() == std.bytes.of_str("RangeInclusive(start:1,end:3)")
+
+    let bld_out: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    to_builder_into(r_fr, mut bld_out, .Some(rng_cfg), Options.default())?
+    assert bld_out.finish() == "2.."
+
+    let opts_full: Options = Options.default()
+        .with_default_extension(Extensions.implicit_some())
+        .without_default_extension(Extensions.implicit_some())
+        .without_recursion_limit()
+    assert opts_full.to_string(Value.some(Value.uint(9u64)))? == "Some(9)"
+    assert opts_full.to_string_pretty(Value.seq([Value.uint(1u64)]), PrettyConfig.new().with_compact_arrays(true))? == "[1]"
+    assert opts_full.from_str("Some(9)")? == Value.some(Value.uint(9u64))
+    assert opts_full.from_bytes(std.bytes.of_str("Some(9)"))? == Value.some(Value.uint(9u64))
+    assert opts_full.parse_document("Some(9)")?.value == Value.some(Value.uint(9u64))
+}
+
+test "serializer rejects invalid identifiers non-whitespace config and deep recursion" {
+    let bad_id: Value = Value.enum_unit("Hello World")
+    let e_id: RonError = try { let _ = to_string(bad_id)?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert e_id.code == .InvalidIdentifier { name: "Hello World" }
+
+    let e_nl: RonError = try { let _ = to_string_pretty(Value.uint(1u64), PrettyConfig.new().with_new_line("a"))?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert e_nl.code is .InvalidPrettyConfig { .. }
+
+    let e_ind: RonError = try { let _ = to_string_pretty(Value.uint(1u64), PrettyConfig.new().with_indentor("x"))?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert e_ind.code is .InvalidPrettyConfig { .. }
+
+    let e_sep: RonError = try { let _ = to_string_pretty(Value.uint(1u64), PrettyConfig.new().with_separator(","))?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert e_sep.code is .InvalidPrettyConfig { .. }
+
+    // Deep nesting fails `ExceededRecursionLimit`; siblings before deep do not raise limit
+    let deep: Value = .Unit
+    for _ in 0u64..150u64 {
+        deep = Value.seq([move deep])
+    }
+    let e_deep: RonError = try { let _ = to_string(deep)?; assert false; RonError.without_span(.Eof) } catch { e => e }
+    assert e_deep.code == .ExceededRecursionLimit
+}
+
+test "full nested document compact and pretty roundtrip" {
+    let src: str = """
+/* Top-level /* nested */ comment */
+#![enable(implicit_some, unwrap_newtypes)]
+GameConfig(
+    window: Window(
+        size: (1920, 1080),
+        title: "RON Engine — 🦀",
+        fullscreen: false,
+    ),
+    audio: (
+        volume: 0.75,
+        muted: None,
+        device: Some("default"),
+    ),
+    levels: [
+        Level(name: r#"raw "quoted" path"#, range: 1..=10, tags: { "boss": true, "secret": false }),
+        Level(name: "vault", range: 0..255, tags: {}),
+    ],
+    checksum: b"\\xde\\xad\\xbe\\xef",
+    big_signed: -170141183460469231731687303715884105728,
+    big_unsigned: 340282366920938463463374607431768211455,
+    special_floats: (inf, -inf, NaN, -NaN, -0.0),
+    r#raw-mode: Fast,
+)
+"""
+    let doc: Document = parse_document(src)?
+    assert doc.declared_extensions.contains(Extensions.implicit_some())
+    assert doc.declared_extensions.contains(Extensions.unwrap_newtypes())
+    assert doc.value.struct_name() == .Some("GameConfig")
+    assert doc.value.get_path("window.size.0") == .Some(Value.uint(1920u64))
+    assert doc.value.get_path("levels.0.range.end") == .Some(Value.uint(10u64))
+    assert doc.value.field("raw-mode") == .Some(Value.enum_unit("Fast"))
+
+    // Compact roundtrip preserves full AST equality (including -NaN, -0.0, 128-bit ints, raw idents)
+    let compact: str = to_string(doc.value)?
+    assert from_str(compact)? == doc.value
+
+    // Pretty roundtrip with compact_ranges & enumerate_arrays also preserves full AST equality
+    let pretty_cfg: PrettyConfig = PrettyConfig.new()
+        .with_compact_ranges(true)
+        .with_enumerate_arrays(true)
+        .with_separate_tuple_members(true)
+    let pretty: str = to_string_pretty(doc.value, pretty_cfg)?
+    assert pretty.contains("1..=10")
+    assert pretty.contains("r#raw-mode:")
+    assert from_str(pretty)? == doc.value
+}

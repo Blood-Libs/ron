@@ -1,0 +1,823 @@
+/// Compact and pretty RON serializer writing directly into a pre-allocated `std.text.Builder`
+/// without intermediate AST or string clones.
+namespace ron
+
+/// Configuration for pretty-printed RON serialization.
+@derive(Eq, std.Show)
+pub struct PrettyConfig {
+    pub depth_limit: u64,
+    pub new_line: str,
+    pub indentor: str,
+    pub separator: str,
+    pub struct_names: bool,
+    pub separate_tuple_members: bool,
+    pub enumerate_arrays: bool,
+    pub extensions: Extensions,
+    pub compact_arrays: bool,
+    pub compact_structs: bool,
+    pub compact_maps: bool,
+    pub escape_strings: bool,
+    pub compact_ranges: bool,
+}
+
+/// Creates a default `PrettyConfig` (4-space indent, `\n` newline, `" "` separator,
+/// `struct_names: true`, `escape_strings: true`, `depth_limit: std.u64.MAX`).
+pub fn PrettyConfig.new() -> PrettyConfig {
+    PrettyConfig {
+        depth_limit: std.u64.MAX,
+        new_line: "\n",
+        indentor: "    ",
+        separator: " ",
+        struct_names: true,
+        separate_tuple_members: false,
+        enumerate_arrays: false,
+        extensions: Extensions.empty(),
+        compact_arrays: false,
+        compact_structs: false,
+        compact_maps: false,
+        escape_strings: true,
+        compact_ranges: false,
+    }
+}
+
+pub fn PrettyConfig.default() -> PrettyConfig {
+    PrettyConfig.new()
+}
+
+impl std.Default for PrettyConfig {
+    fn default() -> Self {
+        PrettyConfig.new()
+    }
+}
+
+pub fn PrettyConfig.with_depth_limit(move c: PrettyConfig, depth_limit: u64) -> PrettyConfig {
+    PrettyConfig { depth_limit, ..move c }
+}
+
+pub fn PrettyConfig.with_new_line(move c: PrettyConfig, move new_line: str) -> PrettyConfig {
+    PrettyConfig { new_line, ..move c }
+}
+
+pub fn PrettyConfig.with_indentor(move c: PrettyConfig, move indentor: str) -> PrettyConfig {
+    PrettyConfig { indentor, ..move c }
+}
+
+pub fn PrettyConfig.with_separator(move c: PrettyConfig, move separator: str) -> PrettyConfig {
+    PrettyConfig { separator, ..move c }
+}
+
+pub fn PrettyConfig.with_struct_names(move c: PrettyConfig, struct_names: bool) -> PrettyConfig {
+    PrettyConfig { struct_names, ..move c }
+}
+
+pub fn PrettyConfig.with_separate_tuple_members(move c: PrettyConfig, separate_tuple_members: bool) -> PrettyConfig {
+    PrettyConfig { separate_tuple_members, ..move c }
+}
+
+pub fn PrettyConfig.with_enumerate_arrays(move c: PrettyConfig, enumerate_arrays: bool) -> PrettyConfig {
+    PrettyConfig { enumerate_arrays, ..move c }
+}
+
+pub fn PrettyConfig.with_extensions(move c: PrettyConfig, extensions: Extensions) -> PrettyConfig {
+    PrettyConfig { extensions, ..move c }
+}
+
+pub fn PrettyConfig.with_compact_arrays(move c: PrettyConfig, compact_arrays: bool) -> PrettyConfig {
+    PrettyConfig { compact_arrays, ..move c }
+}
+
+pub fn PrettyConfig.with_compact_structs(move c: PrettyConfig, compact_structs: bool) -> PrettyConfig {
+    PrettyConfig { compact_structs, ..move c }
+}
+
+pub fn PrettyConfig.with_compact_maps(move c: PrettyConfig, compact_maps: bool) -> PrettyConfig {
+    PrettyConfig { compact_maps, ..move c }
+}
+
+pub fn PrettyConfig.with_escape_strings(move c: PrettyConfig, escape_strings: bool) -> PrettyConfig {
+    PrettyConfig { escape_strings, ..move c }
+}
+
+pub fn PrettyConfig.with_compact_ranges(move c: PrettyConfig, compact_ranges: bool) -> PrettyConfig {
+    PrettyConfig { compact_ranges, ..move c }
+}
+
+// --- Public Serialization API ---
+
+/// Serializes `value` as compact RON using default `Options`.
+pub fn to_string(value: Value) -> str fails { RonError } {
+    to_string_with(value, Options.default())?
+}
+
+/// Serializes `value` as compact RON using custom `Options`.
+pub fn to_string_with(value: Value, options: Options) -> str fails { RonError } {
+    let out: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    to_builder_into(value, mut out, .None, options)?
+    out.finish()
+}
+
+/// Serializes `value` as pretty-printed RON using `config` and default `Options`.
+pub fn to_string_pretty(value: Value, config: PrettyConfig) -> str fails { RonError } {
+    to_string_pretty_with(value, config, Options.default())?
+}
+
+/// Serializes `value` as pretty-printed RON using `config` and custom `Options`.
+pub fn to_string_pretty_with(value: Value, config: PrettyConfig, options: Options) -> str fails { RonError } {
+    let out: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    to_builder_into(value, mut out, .Some(config.clone()), options)?
+    out.finish()
+}
+
+/// Appends compact RON serialization of `value` into `out`.
+pub fn to_bytes_into(value: Value, mut out: std.bytes.Bytes) fails { RonError } {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    to_builder_into(value, mut b, .None, Options.default())?
+    out.push_bytes(b.view_of())
+}
+
+/// Convenience serialization methods on `Options`.
+pub fn Options.to_string(opts: Options, value: Value) -> str fails { RonError } {
+    to_string_with(value, opts)?
+}
+
+pub fn Options.to_string_pretty(opts: Options, value: Value, config: PrettyConfig) -> str fails { RonError } {
+    to_string_pretty_with(value, config, opts)?
+}
+
+/// Internal serializer state borrowing no copies of the AST.
+priv struct Serializer {
+    priv pretty: bool,
+    priv depth_limit: u64,
+    priv new_line: str,
+    priv indentor: str,
+    priv separator: str,
+    priv struct_names: bool,
+    priv separate_tuple_members: bool,
+    priv enumerate_arrays: bool,
+    priv compact_arrays: bool,
+    priv compact_structs: bool,
+    priv compact_maps: bool,
+    priv escape_strings: bool,
+    priv compact_ranges: bool,
+    priv exts: Extensions,
+    priv indent: u64,
+    priv depth: u64,
+    priv max_depth: Option<u64>,
+    priv implicit_some_depth: u64,
+}
+
+/// Serializes `value` directly into `out`.
+pub fn to_builder_into(
+    value: Value,
+    mut out: std.text.Builder,
+    config: Option<PrettyConfig>,
+    options: Options,
+) fails { RonError } {
+    let ser: Serializer = match config {
+        .None => Serializer {
+            pretty: false,
+            depth_limit: 0u64,
+            new_line: "",
+            indentor: "",
+            separator: "",
+            struct_names: true,
+            separate_tuple_members: false,
+            enumerate_arrays: false,
+            compact_arrays: true,
+            compact_structs: true,
+            compact_maps: true,
+            escape_strings: true,
+            compact_ranges: false,
+            exts: options.default_extensions,
+            indent: 0u64,
+            depth: 0u64,
+            max_depth: options.recursion_limit,
+            implicit_some_depth: 0u64,
+        },
+        .Some(cfg) => {
+            if !is_all_ron_whitespace(cfg.new_line) {
+                fail RonError.without_span(.InvalidPrettyConfig { detail: "Invalid non-whitespace `PrettyConfig.new_line`" })
+            }
+            if !is_all_ron_whitespace(cfg.indentor) {
+                fail RonError.without_span(.InvalidPrettyConfig { detail: "Invalid non-whitespace `PrettyConfig.indentor`" })
+            }
+            if !is_all_ron_whitespace(cfg.separator) {
+                fail RonError.without_span(.InvalidPrettyConfig { detail: "Invalid non-whitespace `PrettyConfig.separator`" })
+            }
+            // Emit `#![enable(...)]` headers for extensions enabled on `cfg` but not in `options.default_extensions`
+            let header_exts: Extensions = cfg.extensions.difference(options.default_extensions)
+            write_extension_headers(header_exts, cfg.new_line, mut out)
+            let combined: Extensions = options.default_extensions.union(cfg.extensions)
+            Serializer {
+                pretty: true,
+                depth_limit: cfg.depth_limit,
+                new_line: cfg.new_line.clone(),
+                indentor: cfg.indentor.clone(),
+                separator: cfg.separator.clone(),
+                struct_names: cfg.struct_names || combined.contains(Extensions.explicit_struct_names()),
+                separate_tuple_members: cfg.separate_tuple_members,
+                enumerate_arrays: cfg.enumerate_arrays,
+                compact_arrays: cfg.compact_arrays,
+                compact_structs: cfg.compact_structs,
+                compact_maps: cfg.compact_maps,
+                escape_strings: cfg.escape_strings,
+                compact_ranges: cfg.compact_ranges,
+                exts: combined,
+                indent: 0u64,
+                depth: 0u64,
+                max_depth: options.recursion_limit,
+                implicit_some_depth: 0u64,
+            }
+        },
+    }
+    ser.write_value(value, mut out)?
+}
+
+priv fn write_extension_headers(exts: Extensions, new_line: str, mut out: std.text.Builder) {
+    if exts.contains(Extensions.unwrap_newtypes()) {
+        out.push_str("#![enable(unwrap_newtypes)]")
+        out.push_str(new_line)
+    }
+    if exts.contains(Extensions.implicit_some()) {
+        out.push_str("#![enable(implicit_some)]")
+        out.push_str(new_line)
+    }
+    if exts.contains(Extensions.unwrap_variant_newtypes()) {
+        out.push_str("#![enable(unwrap_variant_newtypes)]")
+        out.push_str(new_line)
+    }
+    if exts.contains(Extensions.explicit_struct_names()) {
+        out.push_str("#![enable(explicit_struct_names)]")
+        out.push_str(new_line)
+    }
+}
+
+@inline
+priv fn Serializer.enter_depth(mut s: Serializer) fails { RonError } {
+    if s.max_depth is .Some(lim) {
+        if s.depth >= lim {
+            fail RonError.without_span(.ExceededRecursionLimit)
+        }
+    }
+    s.depth += 1u64
+}
+
+@inline
+priv fn Serializer.leave_depth(mut s: Serializer) {
+    if s.depth > 0u64 {
+        s.depth -= 1u64
+    }
+}
+
+@inline
+priv fn Serializer.write_indent(s: Serializer, mut out: std.text.Builder) {
+    if s.pretty && s.indent <= s.depth_limit {
+        for _ in 0u64..s.indent {
+            out.push_str(s.indentor)
+        }
+    }
+}
+
+@inline
+priv fn Serializer.write_end_indent(s: Serializer, mut out: std.text.Builder) {
+    if s.pretty && s.indent <= s.depth_limit && s.indent > 1u64 {
+        for _ in 1u64..s.indent {
+            out.push_str(s.indentor)
+        }
+    }
+}
+
+priv fn write_identifier(name: str, mut out: std.text.Builder) fails { RonError } {
+    if !is_valid_raw_ident(name) {
+        fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+    }
+    if needs_raw_ident(name) {
+        out.push_str("r#")
+    }
+    out.push_str(name)
+}
+
+priv fn write_escaped_scalar(cp: u32, is_char_lit: bool, mut out: std.text.Builder) {
+    if cp == 0u32 { out.push_str("\\0"); return }
+    if cp == 9u32 { out.push_str("\\t"); return }
+    if cp == 10u32 { out.push_str("\\n"); return }
+    if cp == 13u32 { out.push_str("\\r"); return }
+    if cp == 39u32 { out.push_str("\\'"); return }
+    if cp == 92u32 { out.push_str("\\\\"); return }
+    if cp == 34u32 {
+        if is_char_lit { out.push_byte('"') } else { out.push_str("\\\"") }
+        return
+    }
+    if cp >= 32u32 && cp <= 126u32 {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    if cp < 128u32 || is_unicode_debug_escaped(cp) {
+        out.push_str("\\u{")
+        out.push_hex(cp.to_u64(), 0u64, .Lower)
+        out.push_byte('}')
+        return
+    }
+    let _ = out.push_scalar(cp)
+}
+
+priv fn write_escaped_str(val: str, mut out: std.text.Builder) {
+    out.push_byte('"')
+    let b: [u8] = val
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        // Bulk-copy plain printable ASCII runs without quotes or backslash
+        let run_start: u64 = i
+        while i < n {
+            let c: u8 = b[i]
+            if c < 32u8 || c > 126u8 || c == '"' || c == '\'' || c == '\\' {
+                break
+            }
+            i += 1u64
+        }
+        if i > run_start {
+            out.push_str_range(val, run_start, i - run_start)
+        }
+        if i >= n { break }
+        let (cp, step): (u32, u64) = decode_utf8_at(b, i)
+        write_escaped_scalar(cp, false, mut out)
+        i += step
+    }
+    out.push_byte('"')
+}
+
+priv fn max_consecutive_hashes(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let cur: u64 = 0u64
+    let best: u64 = 0u64
+    for i in 0u64..n {
+        if b[i] == '#' {
+            cur += 1u64
+            if cur > best { best = cur }
+        } else {
+            cur = 0u64
+        }
+    }
+    best
+}
+
+priv fn write_unescaped_or_raw_str(val: str, is_byte_str: bool, mut out: std.text.Builder) {
+    let needs_raw: bool = val.contains("\"") || val.contains("\\")
+    if needs_raw {
+        let hashes: u64 = max_consecutive_hashes(val) + 1u64
+        if is_byte_str { out.push_str("br") } else { out.push_byte('r') }
+        for _ in 0u64..hashes { out.push_byte('#') }
+        out.push_byte('"')
+        out.push_str(val)
+        out.push_byte('"')
+        for _ in 0u64..hashes { out.push_byte('#') }
+    } else {
+        if is_byte_str { out.push_str("b\"") } else { out.push_byte('"') }
+        out.push_str(val)
+        out.push_byte('"')
+    }
+}
+
+priv fn write_escaped_bytes(bs: [u8], mut out: std.text.Builder) {
+    out.push_str("b\"")
+    let n: u64 = bs.len()
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b == '\t' { out.push_str("\\t") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\'' { out.push_str("\\'") }
+        else if b == '"' { out.push_str("\\\"") }
+        else if b >= 32u8 && b <= 126u8 { out.push_byte(b) }
+        else {
+            out.push_str("\\x")
+            out.push_hex(b.to_u64(), 2u64, .Lower)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_number(num: Number, mut out: std.text.Builder) {
+    match num {
+        .Int(v) => out.push_i64(v),
+        .UInt(v) => out.push_u64(v),
+        .I128(v) => v.push_decimal(mut out),
+        .U128(v) => v.push_decimal(mut out),
+        .Float(v) => {
+            if v != v {
+                if (v.to_bits() >> 63u64) != 0u64 {
+                    out.push_str("-NaN")
+                } else {
+                    out.push_str("NaN")
+                }
+            } else {
+                let tmp: str = ""
+                tmp.push_f64_shortest(v)
+                out.push_str(tmp)
+            }
+        },
+    }
+}
+
+/// Checks if a `NamedStruct` represents a numeric range eligible for `compact_ranges`.
+priv fn try_write_compact_range(name: str, fields: StructFields, mut out: std.text.Builder) -> bool {
+    match fields {
+        .Unit => {
+            if name == "RangeFull" {
+                out.push_str("..")
+                return true
+            }
+            false
+        },
+        .Named(fs) => {
+            let n: u64 = fs.len()
+            if name == "Range" && n == 2u64 && fs[0u64].0 == "start" && fs[1u64].0 == "end" {
+                if fs[0u64].1 is .Number(a) && fs[1u64].1 is .Number(b) {
+                    write_number(a, mut out)
+                    out.push_str("..")
+                    write_number(b, mut out)
+                    return true
+                }
+            } else if name == "RangeInclusive" && n == 2u64 && fs[0u64].0 == "start" && fs[1u64].0 == "end" {
+                if fs[0u64].1 is .Number(a) && fs[1u64].1 is .Number(b) {
+                    write_number(a, mut out)
+                    out.push_str("..=")
+                    write_number(b, mut out)
+                    return true
+                }
+            } else if name == "RangeFrom" && n == 1u64 && fs[0u64].0 == "start" {
+                if fs[0u64].1 is .Number(a) {
+                    write_number(a, mut out)
+                    out.push_str("..")
+                    return true
+                }
+            } else if name == "RangeTo" && n == 1u64 && fs[0u64].0 == "end" {
+                if fs[0u64].1 is .Number(b) {
+                    out.push_str("..")
+                    write_number(b, mut out)
+                    return true
+                }
+            } else if name == "RangeToInclusive" && n == 1u64 && fs[0u64].0 == "end" {
+                if fs[0u64].1 is .Number(b) {
+                    out.push_str("..=")
+                    write_number(b, mut out)
+                    return true
+                }
+            }
+            false
+        },
+        .Tuple(_) => false,
+    }
+}
+
+priv fn Serializer.write_value(mut s: Serializer, value: Value, mut out: std.text.Builder) fails { RonError } {
+    // Handle `Option` first so `implicit_some_depth` backtracking mirrors upstream RON exactly
+    match value {
+        .Option(.None) => {
+            let d: u64 = s.implicit_some_depth
+            s.implicit_some_depth = 0u64
+            for _ in 0u64..d { out.push_str("Some(") }
+            out.push_str("None")
+            for _ in 0u64..d { out.push_byte(')') }
+            return
+        },
+        .Option(.Some(inner)) => {
+            let implicit_some: bool = s.exts.contains(Extensions.implicit_some())
+            if implicit_some {
+                s.implicit_some_depth += 1u64
+                s.enter_depth()?
+                s.write_value(inner, mut out)?
+                s.leave_depth()
+                s.implicit_some_depth = 0u64
+                return
+            }
+            out.push_str("Some(")
+            s.enter_depth()?
+            if s.exts.contains(Extensions.unwrap_variant_newtypes()) {
+                s.write_unwrapped_variant_inner(inner, mut out)?
+            } else {
+                s.write_value(inner, mut out)?
+            }
+            s.leave_depth()
+            out.push_byte(')')
+            return
+        },
+        _ => {
+            s.implicit_some_depth = 0u64
+        },
+    }
+
+    match value {
+        .Unit => out.push_str("()"),
+        .Bool(b) => out.push_bool(b),
+        .Char(cp) => {
+            out.push_byte('\'')
+            write_escaped_scalar(cp, true, mut out)
+            out.push_byte('\'')
+        },
+        .Number(num) => write_number(num, mut out),
+        .String(text) => {
+            if s.escape_strings {
+                write_escaped_str(text, mut out)
+            } else {
+                write_unescaped_or_raw_str(text, false, mut out)
+            }
+        },
+        .Bytes(bs) => {
+            if !s.escape_strings {
+                try {
+                    let text: str = std.text.from_utf8_slice(bs.view_of())?
+                    write_unescaped_or_raw_str(text, true, mut out)
+                } catch {
+                    std.Malformed { .. } => write_escaped_bytes(bs.view_of(), mut out),
+                }
+            } else {
+                write_escaped_bytes(bs.view_of(), mut out)
+            }
+        },
+        .Seq(items) => s.write_seq(items.view_of(), mut out)?,
+        .Tuple(items) => s.write_tuple(items.view_of(), true, mut out)?,
+        .Map(entries) => s.write_map(entries.view_of(), mut out)?,
+        .AnonStruct(fields) => s.write_named_fields(fields.view_of(), true, mut out)?,
+        .NamedStruct(name, fields) => {
+            if s.compact_ranges && try_write_compact_range(name, fields, mut out) {
+                return
+            }
+            match fields {
+                .Unit => {
+                    if s.struct_names {
+                        write_identifier(name, mut out)?
+                    } else {
+                        if !is_valid_raw_ident(name) {
+                            fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+                        }
+                        out.push_str("()")
+                    }
+                },
+                .Tuple(items) => {
+                    if items.len() == 1u64 && s.exts.contains(Extensions.unwrap_newtypes()) {
+                        if !is_valid_raw_ident(name) {
+                            fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+                        }
+                        s.enter_depth()?
+                        s.write_value(items[0u64], mut out)?
+                        s.leave_depth()
+                        return
+                    }
+                    if s.struct_names {
+                        write_identifier(name, mut out)?
+                    } else if !is_valid_raw_ident(name) {
+                        fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+                    }
+                    s.write_tuple(items.view_of(), true, mut out)?
+                },
+                .Named(fs) => {
+                    if s.struct_names {
+                        write_identifier(name, mut out)?
+                    } else if !is_valid_raw_ident(name) {
+                        fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+                    }
+                    s.write_named_fields(fs.view_of(), true, mut out)?
+                },
+            }
+        },
+        .EnumVariant(name, payload) => {
+            write_identifier(name, mut out)?
+            match payload {
+                .Unit => (),
+                .Tuple(items) => {
+                    if items.len() == 1u64 && s.exts.contains(Extensions.unwrap_variant_newtypes()) {
+                        out.push_byte('(')
+                        s.enter_depth()?
+                        s.write_unwrapped_variant_inner(items[0u64], mut out)?
+                        s.leave_depth()
+                        out.push_byte(')')
+                    } else {
+                        s.write_tuple(items.view_of(), true, mut out)?
+                    }
+                },
+                .Named(fs) => {
+                    s.write_named_fields(fs.view_of(), true, mut out)?
+                },
+            }
+        },
+        .Option(_) => (),
+    }
+}
+
+/// Writes the inner value of a newtype variant when `UNWRAP_VARIANT_NEWTYPES` is active,
+/// unwrapping the first structural layer (unit, tuple, newtype struct, named/anon struct).
+priv fn Serializer.write_unwrapped_variant_inner(mut s: Serializer, inner: Value, mut out: std.text.Builder) fails { RonError } {
+    match inner {
+        .Unit => (),
+        .Tuple(items) => s.write_tuple(items.view_of(), false, mut out)?,
+        .AnonStruct(fs) => s.write_named_fields(fs.view_of(), false, mut out)?,
+        .NamedStruct(name, fields) => {
+            if !is_valid_raw_ident(name) {
+                fail RonError.without_span(.InvalidIdentifier { name: name.clone() })
+            }
+            match fields {
+                .Unit => (),
+                .Tuple(items) => {
+                    if items.len() == 1u64 {
+                        s.write_value(items[0u64], mut out)?
+                    } else {
+                        s.write_tuple(items.view_of(), false, mut out)?
+                    }
+                },
+                .Named(fs) => s.write_named_fields(fs.view_of(), false, mut out)?,
+            }
+        },
+        _ => s.write_value(inner, mut out)?,
+    }
+}
+
+priv fn Serializer.write_seq(mut s: Serializer, items: [Value], mut out: std.text.Builder) fails { RonError } {
+    let n: u64 = items.len()
+    out.push_byte('[')
+    if n == 0u64 {
+        out.push_byte(']')
+        return
+    }
+    let multiline: bool = s.pretty && !s.compact_arrays
+    if multiline {
+        s.indent += 1u64
+        if s.indent <= s.depth_limit {
+            out.push_str(s.new_line)
+        }
+    }
+    s.enter_depth()?
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(',')
+            if s.pretty {
+                if multiline && s.indent <= s.depth_limit {
+                    out.push_str(s.new_line)
+                } else {
+                    out.push_str(s.separator)
+                }
+            }
+        }
+        if multiline {
+            s.write_indent(mut out)
+        }
+        if s.pretty && s.enumerate_arrays && s.indent <= s.depth_limit {
+            out.push_str("/*[")
+            out.push_u64(i)
+            out.push_str("]*/ ")
+        }
+        s.write_value(items[i], mut out)?
+    }
+    s.leave_depth()
+    if multiline {
+        if s.indent <= s.depth_limit {
+            out.push_byte(',')
+            out.push_str(s.new_line)
+        }
+        s.write_end_indent(mut out)
+        s.indent -= 1u64
+    }
+    out.push_byte(']')
+}
+
+priv fn Serializer.write_tuple(mut s: Serializer, items: [Value], parens: bool, mut out: std.text.Builder) fails { RonError } {
+    let n: u64 = items.len()
+    if parens { out.push_byte('(') }
+    if n == 0u64 {
+        if parens { out.push_byte(')') }
+        return
+    }
+    let multiline: bool = s.pretty && s.separate_tuple_members
+    if multiline {
+        s.indent += 1u64
+        if s.indent <= s.depth_limit {
+            out.push_str(s.new_line)
+        }
+    }
+    s.enter_depth()?
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(',')
+            if s.pretty {
+                if multiline && s.indent <= s.depth_limit {
+                    out.push_str(s.new_line)
+                } else {
+                    out.push_str(s.separator)
+                }
+            }
+        }
+        if multiline {
+            s.write_indent(mut out)
+        }
+        s.write_value(items[i], mut out)?
+    }
+    s.leave_depth()
+    if multiline {
+        if s.indent <= s.depth_limit {
+            out.push_byte(',')
+            out.push_str(s.new_line)
+        }
+        s.write_end_indent(mut out)
+        s.indent -= 1u64
+    }
+    if parens { out.push_byte(')') }
+}
+
+priv fn Serializer.write_map(mut s: Serializer, entries: [(Value, Value)], mut out: std.text.Builder) fails { RonError } {
+    let n: u64 = entries.len()
+    out.push_byte('{')
+    if n == 0u64 {
+        out.push_byte('}')
+        return
+    }
+    let multiline: bool = s.pretty && !s.compact_maps
+    if multiline {
+        s.indent += 1u64
+        if s.indent <= s.depth_limit {
+            out.push_str(s.new_line)
+        }
+    }
+    s.enter_depth()?
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(',')
+            if s.pretty {
+                if multiline && s.indent <= s.depth_limit {
+                    out.push_str(s.new_line)
+                } else {
+                    out.push_str(s.separator)
+                }
+            }
+        }
+        if multiline {
+            s.write_indent(mut out)
+        }
+        s.write_value(entries[i].0, mut out)?
+        out.push_byte(':')
+        if s.pretty {
+            out.push_str(s.separator)
+        }
+        s.write_value(entries[i].1, mut out)?
+    }
+    s.leave_depth()
+    if multiline {
+        if s.indent <= s.depth_limit {
+            out.push_byte(',')
+            out.push_str(s.new_line)
+        }
+        s.write_end_indent(mut out)
+        s.indent -= 1u64
+    }
+    out.push_byte('}')
+}
+
+priv fn Serializer.write_named_fields(mut s: Serializer, fields: [(str, Value)], parens: bool, mut out: std.text.Builder) fails { RonError } {
+    let n: u64 = fields.len()
+    if parens { out.push_byte('(') }
+    if n == 0u64 {
+        if parens { out.push_byte(')') }
+        return
+    }
+    let multiline: bool = s.pretty && !s.compact_structs
+    if multiline {
+        s.indent += 1u64
+        if s.indent <= s.depth_limit {
+            out.push_str(s.new_line)
+        }
+    }
+    s.enter_depth()?
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(',')
+            if s.pretty {
+                if multiline && s.indent <= s.depth_limit {
+                    out.push_str(s.new_line)
+                } else {
+                    out.push_str(s.separator)
+                }
+            }
+        }
+        if multiline {
+            s.write_indent(mut out)
+        }
+        write_identifier(fields[i].0, mut out)?
+        out.push_byte(':')
+        if s.pretty {
+            out.push_str(s.separator)
+        }
+        s.write_value(fields[i].1, mut out)?
+    }
+    s.leave_depth()
+    if multiline {
+        if s.indent <= s.depth_limit {
+            out.push_byte(',')
+            out.push_str(s.new_line)
+        }
+        s.write_end_indent(mut out)
+        s.indent -= 1u64
+    }
+    if parens { out.push_byte(')') }
+}

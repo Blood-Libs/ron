@@ -1,0 +1,273 @@
+/// Bidirectional JSON <-> RON conversion bridging `ron.Value` and `std.json.Value`.
+namespace ron
+
+/// Converts a scalar RON map key into a JSON object key string.
+priv fn map_key_to_json_key(k: Value) -> str fails { RonError } {
+    match k {
+        .String(s) => s.clone(),
+        .Char(cp) => std.text.from_scalar(cp),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(num) => {
+            let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+            write_number(num, mut b)
+            b.finish()
+        },
+        .EnumVariant(name, .Unit) => name.clone(),
+        .NamedStruct(name, .Unit) => name.clone(),
+        .Unit => "",
+        _ => fail RonError.without_span(.JsonError { detail: "JSON object keys must be scalar RON values" }),
+    }
+}
+
+/// Converts a RON `Number` into a `std.json.Value` (non-finite floats map to `Null`).
+priv fn number_to_json_value(num: Number) -> std.json.Value {
+    match num {
+        .Int(n) => std.json.Value.from_i64(n),
+        .UInt(n) => std.json.Value.from_u64(n),
+        .I128(n) => .Number { value: std.json.Number { text: n.to_str() } },
+        .U128(n) => .Number { value: std.json.Number { text: n.to_str() } },
+        .Float(f) => std.json.Value.from_f64(f),
+    }
+}
+
+priv fn fields_to_json_object(fields: [(str, Value)], depth: u64) -> std.json.Value fails { RonError } {
+    if depth >= DEFAULT_RECURSION_LIMIT {
+        fail RonError.without_span(.ExceededRecursionLimit)
+    }
+    let n: u64 = fields.len()
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    keys.reserve(n)
+    values.reserve(n)
+    for i in 0u64..n {
+        keys.push(fields[i].0.clone())
+        values.push(to_json_value_at(fields[i].1, depth + 1u64)?)
+    }
+    .Object { keys: move keys, values: move values }
+}
+
+priv fn items_to_json_list(items: [Value], depth: u64) -> std.json.Value fails { RonError } {
+    if depth >= DEFAULT_RECURSION_LIMIT {
+        fail RonError.without_span(.ExceededRecursionLimit)
+    }
+    let n: u64 = items.len()
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    for i in 0u64..n {
+        out.push(to_json_value_at(items[i], depth + 1u64)?)
+    }
+    .List { items: move out }
+}
+
+priv fn to_json_value_at(v: Value, depth: u64) -> std.json.Value fails { RonError } {
+    if depth >= DEFAULT_RECURSION_LIMIT {
+        fail RonError.without_span(.ExceededRecursionLimit)
+    }
+    match v {
+        .Unit => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Char(cp) => .Str { value: std.text.from_scalar(cp) },
+        .Number(num) => number_to_json_value(num),
+        .String(s) => .Str { value: s.clone() },
+        .Bytes(bs) => {
+            let n: u64 = bs.len()
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(n)
+            for i in 0u64..n {
+                out.push(std.json.Value.from_u64(bs[i].to_u64()))
+            }
+            .List { items: move out }
+        },
+        .Option(.None) => .Null,
+        .Option(.Some(inner)) => to_json_value_at(inner, depth + 1u64)?,
+        .Seq(items) => items_to_json_list(items.view_of(), depth)?,
+        .Tuple(items) => items_to_json_list(items.view_of(), depth)?,
+        .AnonStruct(fields) => fields_to_json_object(fields.view_of(), depth)?,
+        .Map(entries) => {
+            let n: u64 = entries.len()
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.reserve(n)
+            values.reserve(n)
+            for i in 0u64..n {
+                keys.push(map_key_to_json_key(entries[i].0)?)
+                values.push(to_json_value_at(entries[i].1, depth + 1u64)?)
+            }
+            .Object { keys: move keys, values: move values }
+        },
+        .NamedStruct(_, .Unit) => .Null,
+        .NamedStruct(_, .Tuple(items)) => {
+            if items.len() == 1u64 {
+                to_json_value_at(items[0u64], depth + 1u64)?
+            } else {
+                items_to_json_list(items.view_of(), depth)?
+            }
+        },
+        .NamedStruct(_, .Named(fields)) => fields_to_json_object(fields.view_of(), depth)?,
+        .EnumVariant(name, .Unit) => .Str { value: name.clone() },
+        .EnumVariant(name, .Tuple(items)) => {
+            let payload: std.json.Value = if items.len() == 1u64 {
+                to_json_value_at(items[0u64], depth + 1u64)?
+            } else {
+                items_to_json_list(items.view_of(), depth)?
+            }
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.push(name.clone())
+            values.push(move payload)
+            .Object { keys: move keys, values: move values }
+        },
+        .EnumVariant(name, .Named(fields)) => {
+            let payload: std.json.Value = fields_to_json_object(fields.view_of(), depth)?
+            let keys: buf<str> = std.buf.new<str>()
+            let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            keys.push(name.clone())
+            values.push(move payload)
+            .Object { keys: move keys, values: move values }
+        },
+    }
+}
+
+/// Converts a `ron.Value` into a `std.json.Value`.
+pub fn to_json_value(v: Value) -> std.json.Value fails { RonError } {
+    to_json_value_at(v, 0u64)?
+}
+
+/// Parses a `std.json.Number` exact text into a RON `Number` (`UInt`, `Int`, `U128`, `I128`, or `Float`).
+priv fn json_number_to_ron(text: str) -> Number fails { RonError } {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if n == 0u64 {
+        fail RonError.without_span(.JsonError { detail: "Empty JSON number" })
+    }
+    let is_float: bool = for i in 0u64..n {
+        let c: u8 = b[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_float {
+        let neg: bool = b[0u64] == '-'
+        let start: u64 = if neg { 1u64 } else { 0u64 }
+        // Preserve `-0` as exact integer `0`
+        if neg && n == 2u64 && b[1u64] == '0' {
+            return .Int(0i64)
+        }
+        let hi: u64 = 0u64
+        let lo: u64 = 0u64
+        let overflowed: bool = for i in start..n {
+            let c: u8 = b[i]
+            if c < '0' || c > '9' {
+                fail RonError.without_span(.JsonError { detail: "Invalid JSON number" })
+            }
+            let d: u64 = (c - '0').to_u64()
+            try {
+                let (nhi, nlo): (u64, u64) = u128_mul_add(hi, lo, 10u64, d)?
+                hi = nhi
+                lo = nlo
+            } catch {
+                std.Overflow {} => break true,
+            }
+        } else {
+            false
+        }
+        if !overflowed {
+            if !neg {
+                return if hi == 0u64 { .UInt(lo) } else { .U128(UInt128.from_parts(hi, lo)) }
+            }
+            if hi == 0u64 && lo <= 0x8000_0000_0000_0000u64 {
+                if lo == 0x8000_0000_0000_0000u64 {
+                    return .Int(std.i64.MIN)
+                }
+                return .Int(0i64 - lo.to_i64())
+            }
+            let maybe_i128: Option<Int128> = try { .Some(Int128.from_magnitude(hi, lo, true)?) } catch {
+                std.Overflow {} => .None,
+            }
+            if maybe_i128 is .Some(v128) {
+                return .I128(v128)
+            }
+        }
+    }
+    let f: f64 = try { std.num.parse_f64_bytes(b)? } catch {
+        std.Malformed { .. } => fail RonError.without_span(.JsonError { detail: "Invalid JSON float" }),
+    }
+    .Float(f)
+}
+
+priv fn from_json_value_at(v: std.json.Value, depth: u64) -> Value fails { RonError } {
+    if depth >= DEFAULT_RECURSION_LIMIT {
+        fail RonError.without_span(.ExceededRecursionLimit)
+    }
+    match v {
+        .Null => .Option(.None),
+        .Bool { value } => .Bool(value),
+        .Number { value } => .Number(json_number_to_ron(value.text)?),
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            for i in 0u64..n {
+                out.push(from_json_value_at(items.get(i), depth + 1u64)?)
+            }
+            .Seq(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let entries: Vec<(Value, Value)> = Vec.with_capacity<(Value, Value)>(n)
+            for i in 0u64..n {
+                let k: Value = .String(keys.get(i).clone())
+                let val: Value = from_json_value_at(values.get(i), depth + 1u64)?
+                entries.push((move k, move val))
+            }
+            .Map(move entries)
+        },
+    }
+}
+
+/// Converts a `std.json.Value` into a `ron.Value`.
+pub fn from_json_value(v: std.json.Value) -> Value fails { RonError } {
+    from_json_value_at(v, 0u64)?
+}
+
+/// Serializes a `ron.Value` as a compact JSON string.
+pub fn to_json_string(v: Value) -> str fails { RonError } {
+    let jv: std.json.Value = to_json_value(v)?
+    std.json.encode(jv)
+}
+
+/// Serializes a `ron.Value` as a pretty-printed JSON string.
+pub fn to_json_string_pretty(v: Value) -> str fails { RonError } {
+    let compact: str = to_json_string(v)?
+    try { std.json.format_pretty(compact)? } catch {
+        b => fail RonError.without_span(.JsonError { detail: b.format() }),
+    }
+}
+
+/// Parses a JSON string directly into a `ron.Value`.
+pub fn from_json_string(src: str) -> Value fails { RonError } {
+    let jv: std.json.Value = try { std.json.Value.parse(src)? } catch {
+        b => fail RonError.without_span(.JsonError { detail: b.format() }),
+    }
+    from_json_value(jv)?
+}
+
+/// Transcodes a RON document string into a compact JSON string.
+pub fn ron_to_json(ron_src: str) -> str fails { RonError } {
+    let v: Value = from_str(ron_src)?
+    to_json_string(v)?
+}
+
+/// Transcodes a JSON document string into a compact RON string.
+pub fn json_to_ron(json_src: str) -> str fails { RonError } {
+    let v: Value = from_json_string(json_src)?
+    to_string(v)?
+}
+
+/// Transcodes a JSON document string into a pretty-printed RON string.
+pub fn json_to_ron_pretty(json_src: str, config: PrettyConfig) -> str fails { RonError } {
+    let v: Value = from_json_string(json_src)?
+    to_string_pretty(v, config)?
+}
