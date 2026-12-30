@@ -1,5 +1,7 @@
 # ron
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/ron.svg)](https://bloodpkg.org/pkg/blood-libs/ron/)
+
 Pure Blood (`v0.0.26`) parser, AST, compact/pretty serializer, extensions engine, and JSON bridge for **RON (Rusty Object Notation)**, modeled on [`ron-rs/ron`](https://github.com/ron-rs/ron).
 
 - **100% pure Blood:** `caps: []`, `deps: []`, `0 unsafe`, zero FFI — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown`.
