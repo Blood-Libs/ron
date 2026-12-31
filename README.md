@@ -137,6 +137,27 @@ let err_text: str = try {
 - **No `PrettyConfig.path_meta` comment emitter:** `PrettyConfig` covers all structural and escaping options of `ron-rs/ron` (`depth_limit`, `new_line`, `indentor`, `separator`, `struct_names`, `separate_tuple_members`, `enumerate_arrays`, `extensions`, `compact_arrays`, `compact_structs`, `compact_maps`, `escape_strings`, `compact_ranges`), excluding serde-path metadata comment injection.
 - **Unit struct vs unit enum variant ambiguity in dynamic parsing:** Without a static target schema, bare `Foo` parses as `Value.EnumVariant("Foo", .Unit)` and `Foo()` parses as `Value.NamedStruct("Foo", .Tuple([]))`; both serialize identically to their RON syntax and roundtrip losslessly.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`6670928305980004118`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 31-ron Benchmark Workload (RON Parse + Canonical AST Walk + Compact Roundtrip)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.582 ms/call | 1.156 ms/call | **Blood 1.99× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1900 KiB | 2560 KiB | -26% |
+| **Native ELF binary** (stripped release) | 362.0 KiB | 470.9 KiB | -23% |
+| **Release build time** (cold) | 3.0s | 6.3s | 2.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.046 ms/call | 2.039 ms/call | **Blood 1.95× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 211.7 KiB / **73.9 KiB** | 208.2 KiB / 79.0 KiB | -6% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 111.7 KiB / **57.3 KiB** | 166.9 KiB / 74.0 KiB | -23% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=31 executed=31 passed=31 failed=0 skipped=0 refused=0` (1.09s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.99× faster natively** (`0.582 ms` vs `1.156 ms`) and **Blood is 1.95× faster in WASM32** (-23% `Oz` gz), with `0 unsafe`, `caps: []`, -23% native ELF, and -26% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## License & Attribution
 
 Licensed under the Apache License, Version 2.0 ([`LICENSE`](./LICENSE)). See [`NOTICE.md`](./NOTICE.md) for upstream `ron-rs/ron` attribution.
